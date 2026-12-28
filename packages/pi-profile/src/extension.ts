@@ -10,7 +10,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 
-import { loadProfiledMcpConfig } from "./mcp.ts";
+import { loadMcpValidation, loadProfiledMcpConfig } from "./mcp.ts";
 import {
   applyModifiers,
   DEFAULT_PROFILE_NAME,
@@ -134,7 +134,7 @@ export default async function profileExtension(pi: ExtensionAPI): Promise<void> 
   const agentDir = getAgentDir();
   const config: ProfilesConfig = loadProfiles(agentDir);
   const profiles = config.profiles;
-  const noMcp = process.argv.includes("--no-mcp");
+  const mcpValidation = process.argv.includes("--no-mcp") ? undefined : await loadMcpValidation();
   let activeName: string | null = null;
   let activeProfile: ProfileDefinition = emptyProfile();
   let baseTools: string[] = [];
@@ -220,7 +220,7 @@ export default async function profileExtension(pi: ExtensionAPI): Promise<void> 
   hook.after = () => {
     void createCodemodeExtension()(wrappedPi);
     void createToolSearchExtension()(wrappedPi);
-    if (!noMcp) {
+    if (mcpValidation) {
       void createMcpExtension({
         loadConfig: (ctx: ExtensionContext) =>
           loadProfiledMcpConfig({
@@ -228,6 +228,7 @@ export default async function profileExtension(pi: ExtensionAPI): Promise<void> 
             cwd: ctx.cwd,
             projectTrusted: ctx.isProjectTrusted(),
             mcpModifiers: activeProfile.mcp,
+            mcpValidation,
           }),
       })(wrappedPi);
     }

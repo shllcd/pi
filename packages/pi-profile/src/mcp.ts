@@ -1,14 +1,43 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { findPackageJSON } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { CONFIG_DIR_NAME, type LoadedMcpConfig, type McpServerConfig, type McpServerEntry } from "@earendil-works/pi-coding-agent";
-import { isMcpServerOverride, mcpNamespace, validateMcpServerConfig as validateMcpServerFields } from "@earendil-works/pi-mcp";
 
 import { resolveToggle } from "./profiles.ts";
 
 const OVERRIDE_KEYS = ["enabled", "exposure", "toolExposure"];
 const EXPOSURES = new Set(["codemode", "deferred", "direct", "hidden"]);
 const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+
+interface McpValidationOptions {
+  checkMetadataDocumentCallback: (callbackUrl: string | undefined) => string | undefined;
+}
+
+type McpValidationResult = { kind: "invalid"; error: string } | { kind: "http" | "stdio"; config: unknown };
+
+export interface McpValidation {
+  isMcpServerOverride(entry: Record<string, unknown>): boolean;
+  mcpNamespace(server: string): string;
+  validateMcpServerConfig(name: string, raw: unknown, options: McpValidationOptions): McpValidationResult;
+}
+
+export async function loadMcpValidation(): Promise<McpValidation> {
+  const base = process.argv[1];
+  if (!base) throw new Error("Cannot locate @earendil-works/pi-mcp without a Pi entry path");
+  const manifestPath = findPackageJSON("@earendil-works/pi-mcp", base);
+  if (!manifestPath) throw new Error("Cannot locate @earendil-works/pi-mcp");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { exports?: { "."?: { import?: string } } };
+  const entry = manifest.exports?.["."]?.import;
+  if (!entry) throw new Error("Missing @earendil-works/pi-mcp import entry");
+  const module = (await import(pathToFileURL(resolve(dirname(manifestPath), entry)).href)) as unknown as McpValidation;
+  return {
+    isMcpServerOverride: (entry) => module.isMcpServerOverride(entry),
+    mcpNamespace: (server) => module.mcpNamespace(server),
+    validateMcpServerConfig: (name, raw, options) => module.validateMcpServerConfig(name, raw, options),
+  };
+}
 
 interface ConfigState {
   servers: Map<string, McpServerEntry>;
@@ -67,9 +96,9 @@ function checkAuth(entry: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-function validateConfig(name: string, raw: unknown): McpServerConfig | string {
+function validateConfig(name: string, raw: unknown, validation: McpValidation): McpServerConfig | string {
   const normalized = isRecord(raw) ? withResolvedExposures(raw) : raw;
-  const result = validateMcpServerFields(name, normalized, {
+  const result = validation.validateMcpServerConfig(name, normalized, {
     checkMetadataDocumentCallback: (callbackUrl) =>
       callbackUrl === undefined || (new URL(callbackUrl).hostname !== "[::1]" && new URL(callbackUrl).pathname === "/callback")
         ? undefined
@@ -86,7 +115,7 @@ function validateConfig(name: string, raw: unknown): McpServerConfig | string {
   return result.config as McpServerConfig;
 }
 
-function readConfigFile(path: string, scope: "global" | "project", state: ConfigState): void {
+function readConfigFile(path: string, scope: "global" | "project", state: ConfigState, validation: McpValidation): void {
   if (!existsSync(path)) return;
   let parsed: unknown;
   try {
@@ -105,7 +134,7 @@ function readConfigFile(path: string, scope: "global" | "project", state: Config
     state.errors.push(`${path}: autoEnableCodemode must be a boolean`);
   }
   for (const [name, value] of Object.entries(parsed.mcpServers ?? {})) {
-    if (scope === "project" && isRecord(value) && isMcpServerOverride(value)) {
+    if (scope === "project" && isRecord(value) && validation.isMcpServerOverride(value)) {
       const base = state.servers.get(name);
       const extra = Object.keys(value).filter((key) => !OVERRIDE_KEYS.includes(key));
       if (!base) {
@@ -113,7 +142,7 @@ function readConfigFile(path: string, scope: "global" | "project", state: Config
       } else if (extra.length > 0) {
         state.errors.push(`${path}: server "${name}": an override can only set ${OVERRIDE_KEYS.join(", ")}`);
       } else {
-        const config = validateConfig(name, { ...base.config, ...value });
+        const config = validateConfig(name, { ...base.config, ...value }, validation);
         if (typeof config === "string") {
           state.errors.push(`${path}: ${config}`);
         } else {
@@ -122,12 +151,14 @@ function readConfigFile(path: string, scope: "global" | "project", state: Config
       }
       continue;
     }
-    const config = validateConfig(name, value);
+    const config = validateConfig(name, value, validation);
     if (typeof config === "string") {
       state.errors.push(`${path}: ${config}`);
       continue;
     }
-    const clash = [...state.servers.keys()].find((other) => other !== name && mcpNamespace(other) === mcpNamespace(name));
+    const clash = [...state.servers.keys()].find(
+      (other) => other !== name && validation.mcpNamespace(other) === validation.mcpNamespace(name),
+    );
     if (clash) {
       state.errors.push(`${path}: server "${name}" conflicts with "${clash}"`);
       continue;
@@ -145,11 +176,12 @@ export function loadProfiledMcpConfig(options: {
   cwd: string;
   projectTrusted: boolean;
   mcpModifiers: readonly string[];
+  mcpValidation: McpValidation;
 }): LoadedMcpConfig {
   const state: ConfigState = { servers: new Map(), errors: [] };
-  readConfigFile(join(options.agentDir, "mcp.json"), "global", state);
+  readConfigFile(join(options.agentDir, "mcp.json"), "global", state, options.mcpValidation);
   const projectConfig = options.projectTrusted ? join(options.cwd, CONFIG_DIR_NAME, "mcp.json") : undefined;
-  if (projectConfig) readConfigFile(projectConfig, "project", state);
+  if (projectConfig) readConfigFile(projectConfig, "project", state, options.mcpValidation);
 
   const servers: McpServerEntry[] = [];
   for (const entry of state.servers.values()) {
