@@ -1,0 +1,22 @@
+{
+  "name": "@shllcd/pi-bash",
+  "version": "0.1.0",
+  "description": "Reliable bash execution and operating guidelines for Pi",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  }
+}

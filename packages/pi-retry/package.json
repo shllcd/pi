@@ -1,0 +1,22 @@
+{
+  "name": "@shllcd/pi-retry",
+  "version": "0.1.0",
+  "description": "Uncapped transport retries for Pi provider requests",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "name": "@shllcd/pi-jobs",
+  "version": "0.1.0",
+  "description": "Background shell jobs for Pi",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "@shllcd/pi-rules": "workspace:*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ],
+    "rules": [
+      "./rules"
+    ]
+  }
+}

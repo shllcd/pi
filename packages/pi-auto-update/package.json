@@ -1,0 +1,21 @@
+{
+  "name": "@shllcd/pi-auto-update",
+  "version": "0.1.0",
+  "description": "Silent background updates for Pi and installed packages",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  }
+}

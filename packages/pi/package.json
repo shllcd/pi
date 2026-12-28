@@ -1,0 +1,37 @@
+{
+  "name": "@shllcd/pi",
+  "version": "0.1.0",
+  "description": "",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@shllcd/pi-agents": "workspace:*",
+    "@shllcd/pi-auto-update": "workspace:*",
+    "@shllcd/pi-bash": "workspace:*",
+    "@shllcd/pi-compaction": "workspace:*",
+    "@shllcd/pi-goal": "workspace:*",
+    "@shllcd/pi-ipython": "workspace:*",
+    "@shllcd/pi-jobs": "workspace:*",
+    "@shllcd/pi-profile": "workspace:*",
+    "@shllcd/pi-retry": "workspace:*",
+    "@shllcd/pi-rules": "workspace:*",
+    "@shllcd/pi-status": "workspace:*"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "rules": [
+      "./rules"
+    ]
+  }
+}
