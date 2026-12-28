@@ -7,12 +7,19 @@
     "check": "vp check",
     "fmt": "vp fmt",
     "lint": "vp lint",
-    "prepare": "vp config --no-agent"
+    "prepare": "node scripts/prepare.mjs"
   },
-  "devDependencies": {
-    "@types/node": "catalog:",
-    "typescript": "catalog:",
-    "vite": "catalog:",
-    "vite-plus": "catalog:"
+  "pi": {
+    "extensions": [
+      "./packages/pi/extensions"
+    ],
+    "skills": [
+      "./packages/pi/skills"
+    ],
+    "rules": [
+      "./packages/pi/rules",
+      "./packages/pi-ipython/rules",
+      "./packages/pi-jobs/rules"
+    ]
   }
 }

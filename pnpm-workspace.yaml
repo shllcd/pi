@@ -16,5 +16,11 @@ catalog:
 minimumReleaseAgeExclude:
   - minimatch@11.0.28
 
+publicHoistPattern:
+  - "@types/node"
+  - typescript
+  - vite
+  - vite-plus
+
 overrides:
   vite@*: "catalog:"

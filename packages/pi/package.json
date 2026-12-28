@@ -1,7 +1,7 @@
 {
   "name": "@shllcd/pi",
   "version": "0.1.0",
-  "description": "",
+  "description": "Bundled Pi extension suite with skills and rules",
   "keywords": [
     "pi-package"
   ],
