@@ -56,10 +56,12 @@ for (const pattern of packagePatterns) {
   }
 }
 
-const packages = [...packageDirs].sort().map((directory) => ({
-  directory,
-  manifest: JSON.parse(readFileSync(join(directory, "package.json"), "utf8")),
-}));
+const packages = [...packageDirs]
+  .sort((left, right) => left.localeCompare(right))
+  .map((directory) => ({
+    directory,
+    manifest: JSON.parse(readFileSync(join(directory, "package.json"), "utf8")),
+  }));
 
 const specs = new Map();
 for (const { manifest } of packages) {
