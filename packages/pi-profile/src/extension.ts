@@ -3,12 +3,15 @@ import {
   createCodemodeExtension,
   createMcpExtension,
   createToolSearchExtension,
+  DynamicBorder,
   getAgentDir,
+  keyText,
   type ExtensionAPI,
   type ExtensionCommandContext,
   type ExtensionContext,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { Container, fuzzyFilter, getSelectPageIndex, Input, Spacer, Text, type Component } from "@earendil-works/pi-tui";
 
 import { loadMcpValidation, loadProfiledMcpConfig } from "./mcp.ts";
 import {
@@ -145,6 +148,176 @@ export default async function profileExtension(pi: ExtensionAPI): Promise<void> 
 
   const wrappedPi = createWrappedPi(pi, () => activeProfile);
 
+  const applySelectedProfile = (name: string | null): void => {
+    activeName = name;
+    activeProfile = profileDefinition(profiles, name);
+    pi.setActiveTools(
+      applyModifiers(
+        baseTools,
+        activeProfile.tools,
+        pi.getAllTools().map((tool) => tool.name),
+      ),
+    );
+    lastAppliedTools = pi.getActiveTools();
+    const allSkills = pi
+      .getCommands()
+      .filter((command) => command.source === "skill" && command.name.startsWith("skill:"))
+      .map((command) => command.name.slice("skill:".length));
+    disabledSkills = disabledSkillNames(allSkills, activeProfile.skills);
+    setDisabledSkillNames(disabledSkills);
+  };
+
+  const showProfileInfo = (ctx: ExtensionCommandContext): void => {
+    const names = [DEFAULT_PROFILE_NAME, ...profiles.keys()];
+    const configNote = config.error ? `\nConfig error: ${config.error}` : "";
+    ctx.ui.notify(`Active profile: ${activeName ?? DEFAULT_PROFILE_NAME}\nAvailable: ${names.join(", ")}${configNote}`, "info");
+  };
+
+  const openProfileSettings = async (ctx: ExtensionCommandContext): Promise<void> => {
+    if (ctx.mode !== "tui") {
+      showProfileInfo(ctx);
+      return;
+    }
+    const currentName = activeName ?? DEFAULT_PROFILE_NAME;
+    const savedName = config.selectedProfile ?? DEFAULT_PROFILE_NAME;
+    const otherNames = [DEFAULT_PROFILE_NAME, ...profiles.keys()].filter((name) => name !== currentName && name !== savedName).sort();
+    const allNames = [...new Set([currentName, savedName, ...otherNames])];
+    const labelKey = (key: string) =>
+      key
+        .split("/")
+        .map((sequence) =>
+          sequence
+            .split("+")
+            .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+            .join("+"),
+        )
+        .join("/");
+    const hint = `  ${labelKey(keyText("tui.select.confirm"))} to select · ${labelKey(keyText("app.models.save"))} to set as default · ${labelKey(keyText("tui.select.cancel"))} to cancel`;
+    const choice = await ctx.ui.custom<{ action: "select" | "save"; name: string } | undefined>((tui, theme, keybindings, done) => {
+      const maxVisible = 10;
+      const searchInput = new Input();
+      const listContainer = new Container();
+      let filteredNames = [...allNames];
+      let selectedIndex = 0;
+      let errorMessage = "";
+      const updateList = () => {
+        listContainer.clear();
+        const startIndex = Math.max(0, Math.min(selectedIndex - Math.floor(maxVisible / 2), filteredNames.length - maxVisible));
+        const endIndex = Math.min(startIndex + maxVisible, filteredNames.length);
+        for (let index = startIndex; index < endIndex; index++) {
+          const name = filteredNames[index];
+          if (name === undefined) continue;
+          const isSelected = index === selectedIndex;
+          const cursor = isSelected ? theme.fg("accent", "→ ") : "  ";
+          const currentMarker = name === currentName ? theme.fg("accent", "✓ ") : "  ";
+          const nameText = isSelected ? theme.fg("accent", name) : name;
+          const defaultBadge = name === savedName ? theme.fg("muted", " · default") : "";
+          listContainer.addChild(new Text(`${cursor}${currentMarker}${nameText}${defaultBadge}`, 0, 0));
+        }
+        if (startIndex > 0 || endIndex < filteredNames.length) {
+          listContainer.addChild(new Text(theme.fg("muted", `  (${selectedIndex + 1}/${filteredNames.length})`), 0, 0));
+        }
+        if (filteredNames.length === 0) {
+          listContainer.addChild(new Text(theme.fg("muted", "  No matching profiles"), 0, 0));
+        }
+        if (errorMessage) {
+          listContainer.addChild(new Spacer(1));
+          listContainer.addChild(new Text(theme.fg("error", `  ${errorMessage}`), 0, 0));
+        }
+      };
+      const selectName = (action: "select" | "save") => {
+        const name = filteredNames[selectedIndex];
+        if (name === undefined) return;
+        if (action === "save") {
+          const result = saveSelectedProfile(agentDir, name === DEFAULT_PROFILE_NAME ? null : name);
+          if ("error" in result) {
+            errorMessage = result.error;
+            updateList();
+            tui.requestRender();
+            return;
+          }
+        }
+        done({ action, name });
+      };
+      const filterNames = (query: string) => {
+        const previousName = filteredNames[selectedIndex];
+        filteredNames = query ? fuzzyFilter(allNames, query, (name) => name) : [...allNames];
+        const previousIndex = previousName === undefined ? -1 : filteredNames.indexOf(previousName);
+        selectedIndex = query ? 0 : Math.max(0, Math.min(previousIndex >= 0 ? previousIndex : selectedIndex, filteredNames.length - 1));
+        errorMessage = "";
+        updateList();
+      };
+      searchInput.onSubmit = () => selectName("select");
+      const container = new Container();
+      container.addChild(new DynamicBorder((text) => theme.fg("border", text)));
+      container.addChild(new Spacer(1));
+      container.addChild(new Text("Profile", 0, 0));
+      if (config.error) container.addChild(new Text(theme.fg("error", config.error), 0, 0));
+      container.addChild(new Spacer(1));
+      container.addChild(searchInput);
+      container.addChild(new Spacer(1));
+      container.addChild(listContainer);
+      container.addChild(new Spacer(1));
+      container.addChild(new Text(theme.fg("dim", hint), 0, 0));
+      container.addChild(new DynamicBorder((text) => theme.fg("border", text)));
+      updateList();
+      let focused = false;
+      const component: Component & { capturesViewportInput: boolean; focused: boolean } = {
+        capturesViewportInput: true,
+        get focused() {
+          return focused;
+        },
+        set focused(value: boolean) {
+          focused = value;
+          searchInput.focused = value;
+        },
+        render(width: number) {
+          return container.render(width);
+        },
+        invalidate() {
+          container.invalidate();
+        },
+        handleInput(data: string) {
+          const pageIndex = getSelectPageIndex(keybindings, data, selectedIndex, filteredNames.length, maxVisible);
+          if (keybindings.matches(data, "tui.select.up")) {
+            if (filteredNames.length === 0) return;
+            selectedIndex = selectedIndex === 0 ? filteredNames.length - 1 : selectedIndex - 1;
+            errorMessage = "";
+            updateList();
+          } else if (keybindings.matches(data, "tui.select.down")) {
+            if (filteredNames.length === 0) return;
+            selectedIndex = selectedIndex === filteredNames.length - 1 ? 0 : selectedIndex + 1;
+            errorMessage = "";
+            updateList();
+          } else if (pageIndex !== undefined) {
+            if (filteredNames.length === 0) return;
+            selectedIndex = pageIndex;
+            errorMessage = "";
+            updateList();
+          } else if (keybindings.matches(data, "tui.select.confirm")) {
+            selectName("select");
+          } else if (keybindings.matches(data, "tui.select.cancel")) {
+            done(undefined);
+          } else if (keybindings.matches(data, "app.models.save")) {
+            selectName("save");
+          } else {
+            const previousQuery = searchInput.getValue();
+            searchInput.handleInput(data);
+            const query = searchInput.getValue();
+            if (query !== previousQuery) filterNames(query);
+          }
+          tui.requestRender();
+        },
+      };
+      return component;
+    });
+    if (!choice) return;
+    const name = choice.name === DEFAULT_PROFILE_NAME ? null : choice.name;
+    pi.appendEntry(PROFILE_STATE_ENTRY, { profile: name });
+    applySelectedProfile(name);
+    await ctx.reload();
+  };
+
   pi.registerCommand("profile", {
     description: "Show or switch the active resource profile",
     getArgumentCompletions: (prefix: string) => {
@@ -154,32 +327,16 @@ export default async function profileExtension(pi: ExtensionAPI): Promise<void> 
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       const requested = args.trim();
       if (requested === "") {
-        const names = [DEFAULT_PROFILE_NAME, ...profiles.keys()];
-        const configNote = config.error ? `\nConfig error: ${config.error}` : "";
-        ctx.ui.notify(`Active profile: ${activeName ?? DEFAULT_PROFILE_NAME}\nAvailable: ${names.join(", ")}${configNote}`, "info");
+        await openProfileSettings(ctx);
         return;
       }
-      if (requested === DEFAULT_PROFILE_NAME) {
-        const error = saveSelectedProfile(agentDir, null);
-        if (error) {
-          ctx.ui.notify(error, "error");
-          return;
-        }
-        pi.appendEntry(PROFILE_STATE_ENTRY, { profile: null });
-        await ctx.reload();
-        return;
-      }
-      if (!profiles.has(requested)) {
+      const name = requested === DEFAULT_PROFILE_NAME ? null : requested;
+      if (name !== null && !profiles.has(name)) {
         const names = [DEFAULT_PROFILE_NAME, ...profiles.keys()];
         ctx.ui.notify(`Unknown profile "${requested}". Available: ${names.join(", ")}`, "error");
         return;
       }
-      const error = saveSelectedProfile(agentDir, requested);
-      if (error) {
-        ctx.ui.notify(error, "error");
-        return;
-      }
-      pi.appendEntry(PROFILE_STATE_ENTRY, { profile: requested });
+      pi.appendEntry(PROFILE_STATE_ENTRY, { profile: name });
       await ctx.reload();
     },
   });
@@ -187,9 +344,6 @@ export default async function profileExtension(pi: ExtensionAPI): Promise<void> 
   pi.on("session_start", (_event, ctx: ExtensionContext) => {
     const entries = ctx.sessionManager.getBranch();
     const sessionProfile = readActiveProfileName(entries, profiles);
-    activeName = sessionProfile === undefined ? config.selectedProfile : sessionProfile;
-    activeProfile = profileDefinition(profiles, activeName);
-
     const storedBase = readBaseTools(entries);
     if (storedBase === undefined) {
       baseTools = [...pi.getActiveTools()];
@@ -197,22 +351,7 @@ export default async function profileExtension(pi: ExtensionAPI): Promise<void> 
     } else {
       baseTools = [...storedBase];
     }
-
-    pi.setActiveTools(
-      applyModifiers(
-        baseTools,
-        activeProfile.tools,
-        pi.getAllTools().map((tool) => tool.name),
-      ),
-    );
-    lastAppliedTools = pi.getActiveTools();
-
-    const allSkills = pi
-      .getCommands()
-      .filter((command) => command.source === "skill" && command.name.startsWith("skill:"))
-      .map((command) => command.name.slice("skill:".length));
-    disabledSkills = disabledSkillNames(allSkills, activeProfile.skills);
-    setDisabledSkillNames(disabledSkills);
+    applySelectedProfile(sessionProfile === undefined ? config.selectedProfile : sessionProfile);
   });
 
   const hook = runtimeHook();

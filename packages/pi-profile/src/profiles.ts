@@ -66,30 +66,252 @@ export function loadProfiles(agentDir: string): ProfilesConfig {
   return { profiles, selectedProfile };
 }
 
-export function saveSelectedProfile(agentDir: string, name: string | null): string | undefined {
+interface JsonMemberSpan {
+  readonly key: string;
+  readonly keyStart: number;
+  readonly keyEnd: number;
+  readonly valueStart: number;
+  readonly valueEnd: number;
+}
+
+interface JsonObjectScan {
+  readonly openBrace: number;
+  readonly closeBrace: number;
+  readonly members: readonly JsonMemberSpan[];
+}
+
+interface LineBounds {
+  readonly start: number;
+  readonly end: number;
+  readonly next: number;
+}
+
+function isJsonWhitespace(char: string | undefined): boolean {
+  return char === " " || char === "\t" || char === "\n" || char === "\r";
+}
+
+function skipJsonWhitespace(text: string, start: number): number {
+  let index = start;
+  while (index < text.length && isJsonWhitespace(text[index])) index++;
+  return index;
+}
+
+function scanJsonStringEnd(text: string, start: number): number {
+  let index = start + 1;
+  while (index < text.length) {
+    if (text[index] === "\\") {
+      index += 2;
+      continue;
+    }
+    if (text[index] === '"') return index + 1;
+    index++;
+  }
+  throw new Error("Unterminated JSON string");
+}
+
+function scanJsonValueEnd(text: string, start: number): number {
+  const first = text[start];
+  if (first === '"') return scanJsonStringEnd(text, start);
+  if (first === "{" || first === "[") {
+    let depth = 0;
+    let index = start;
+    while (index < text.length) {
+      const char = text[index];
+      if (char === '"') {
+        index = scanJsonStringEnd(text, index);
+        continue;
+      }
+      if (char === "{" || char === "[") depth++;
+      else if (char === "}" || char === "]") {
+        depth--;
+        if (depth === 0) return index + 1;
+      }
+      index++;
+    }
+    throw new Error("Unterminated JSON value");
+  }
+  let index = start;
+  while (index < text.length && !isJsonWhitespace(text[index]) && text[index] !== "," && text[index] !== "}" && text[index] !== "]") {
+    index++;
+  }
+  return index;
+}
+
+function scanTopLevelObject(text: string): JsonObjectScan {
+  let index = skipJsonWhitespace(text, 0);
+  if (text[index] !== "{") throw new Error("Expected a JSON object");
+  const openBrace = index;
+  index = skipJsonWhitespace(text, index + 1);
+  const members: JsonMemberSpan[] = [];
+  if (text[index] === "}") return { openBrace, closeBrace: index, members };
+  while (index < text.length) {
+    if (text[index] !== '"') throw new Error("Expected a property name");
+    const keyStart = index;
+    const keyEnd = scanJsonStringEnd(text, index);
+    const key = JSON.parse(text.slice(keyStart, keyEnd)) as string;
+    index = skipJsonWhitespace(text, keyEnd);
+    if (text[index] !== ":") throw new Error("Expected ':' after property name");
+    index = skipJsonWhitespace(text, index + 1);
+    const valueStart = index;
+    const valueEnd = scanJsonValueEnd(text, valueStart);
+    members.push({ key, keyStart, keyEnd, valueStart, valueEnd });
+    index = skipJsonWhitespace(text, valueEnd);
+    if (text[index] === ",") {
+      index = skipJsonWhitespace(text, index + 1);
+      continue;
+    }
+    if (text[index] === "}") return { openBrace, closeBrace: index, members };
+    throw new Error("Expected ',' or '}' in JSON object");
+  }
+  throw new Error("Unterminated JSON object");
+}
+
+function lineBounds(text: string, index: number): LineBounds {
+  let start = index;
+  while (start > 0 && text[start - 1] !== "\n" && text[start - 1] !== "\r") start--;
+  let end = index;
+  while (end < text.length && text[end] !== "\n" && text[end] !== "\r") end++;
+  let next = end;
+  if (text[next] === "\r" && text[next + 1] === "\n") next += 2;
+  else if (text[next] === "\n" || text[next] === "\r") next += 1;
+  return { start, end, next };
+}
+
+function lineIndent(text: string, index: number): string | undefined {
+  const prefix = text.slice(lineBounds(text, index).start, index);
+  return /^[ \t]*$/.test(prefix) ? prefix : undefined;
+}
+
+function removeJsonProperty(text: string, scan: JsonObjectScan, index: number): string {
+  const member = scan.members[index];
+  if (!member) return text;
+  if (scan.members.length === 1) {
+    const bounds = lineBounds(text, member.keyStart);
+    const prefix = text.slice(bounds.start, member.keyStart);
+    const tail = text.slice(member.valueEnd, bounds.end);
+    if (bounds.next > bounds.end && /^[ \t]*$/.test(prefix) && /^[ \t]*$/.test(tail)) {
+      return text.slice(0, bounds.start) + text.slice(bounds.next);
+    }
+    return text.slice(0, member.keyStart) + text.slice(member.valueEnd);
+  }
+  if (index === scan.members.length - 1) {
+    const previous = scan.members[index - 1];
+    if (!previous) return text;
+    return text.slice(0, previous.valueEnd) + text.slice(member.valueEnd);
+  }
+  const next = scan.members[index + 1];
+  if (!next) return text;
+  const bounds = lineBounds(text, member.keyStart);
+  const nextBounds = lineBounds(text, next.keyStart);
+  const prefix = text.slice(bounds.start, member.keyStart);
+  const tail = text.slice(member.valueEnd, bounds.end);
+  if (bounds.start !== nextBounds.start && bounds.next > bounds.end && /^[ \t]*$/.test(prefix) && /^[ \t]*,?[ \t]*$/.test(tail)) {
+    return text.slice(0, bounds.start) + text.slice(bounds.next);
+  }
+  return text.slice(0, member.keyStart) + text.slice(next.keyStart);
+}
+
+function insertProfileProperty(text: string, scan: JsonObjectScan, name: string): string {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const first = scan.members[0];
+  const colon = first ? text.slice(first.keyEnd, first.valueStart) : ": ";
+  const insertion = `"profile"${colon}${JSON.stringify(name)}`;
+  if (scan.members.length === 0) {
+    if (text.slice(scan.openBrace + 1, scan.closeBrace).includes("\n")) {
+      const closeLine = lineBounds(text, scan.closeBrace);
+      const closePrefix = text.slice(closeLine.start, scan.closeBrace);
+      if (closeLine.start > scan.openBrace && /^[ \t]*$/.test(closePrefix)) {
+        const indent = `${closePrefix}  `;
+        return text.slice(0, closeLine.start) + `${indent}${insertion}${eol}` + text.slice(closeLine.start);
+      }
+    }
+    return text.slice(0, scan.openBrace + 1) + insertion + text.slice(scan.openBrace + 1);
+  }
+  const last = scan.members[scan.members.length - 1];
+  if (!last) return text;
+  if (text.slice(scan.openBrace + 1, first?.keyStart ?? scan.closeBrace).includes("\n")) {
+    const indent = (first ? lineIndent(text, first.keyStart) : undefined) ?? "  ";
+    return text.slice(0, last.valueEnd) + `,${eol}${indent}${insertion}` + text.slice(last.valueEnd);
+  }
+  const separator =
+    first && scan.members.length > 1
+      ? text.slice(first.valueEnd, scan.members[1]?.keyStart ?? first.valueEnd).replace(/^,/, "")
+      : colon.includes(" ")
+        ? " "
+        : "";
+  return text.slice(0, last.valueEnd) + `,${separator}${insertion}` + text.slice(last.valueEnd);
+}
+
+function updateProfileBody(body: string, name: string | null): string {
+  if (name === null) {
+    let updated = body;
+    while (true) {
+      const scan = scanTopLevelObject(updated);
+      let index = -1;
+      for (let memberIndex = scan.members.length - 1; memberIndex >= 0; memberIndex--) {
+        if (scan.members[memberIndex]?.key === "profile") {
+          index = memberIndex;
+          break;
+        }
+      }
+      if (index === -1) return updated;
+      updated = removeJsonProperty(updated, scan, index);
+    }
+  }
+  const scan = scanTopLevelObject(body);
+  let index = -1;
+  for (let memberIndex = scan.members.length - 1; memberIndex >= 0; memberIndex--) {
+    if (scan.members[memberIndex]?.key === "profile") {
+      index = memberIndex;
+      break;
+    }
+  }
+  if (index === -1) return insertProfileProperty(body, scan, name);
+  const member = scan.members[index];
+  if (!member) return body;
+  const currentValue = JSON.parse(body.slice(member.valueStart, member.valueEnd)) as unknown;
+  if (currentValue === name) return body;
+  return body.slice(0, member.valueStart) + JSON.stringify(name) + body.slice(member.valueEnd);
+}
+
+function updateProfileText(text: string, name: string | null): string {
+  const bom = text.charCodeAt(0) === 0xfeff ? "\ufeff" : "";
+  const body = bom ? text.slice(1) : text;
+  return `${bom}${updateProfileBody(body, name)}`;
+}
+
+export function saveSelectedProfile(agentDir: string, name: string | null): { isWritten: boolean } | { error: string } {
   const path = join(agentDir, "settings.json");
-  const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+  if (!existsSync(path)) {
+    return name === null ? { isWritten: false } : { error: `${path}: profile "${name}" is not defined` };
+  }
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    return { error: `${path}: ${error instanceof Error ? error.message : String(error)}` };
+  }
   let parsed: unknown = {};
   if (text !== "") {
     try {
       parsed = JSON.parse(stripBom(text));
     } catch (error) {
-      return `${path}: ${error instanceof Error ? error.message : String(error)}`;
+      return { error: `${path}: ${error instanceof Error ? error.message : String(error)}` };
     }
   }
-  if (!isRecord(parsed)) return `${path}: expected a JSON object`;
+  if (!isRecord(parsed)) return { error: `${path}: expected a JSON object` };
   if (name !== null && (!isRecord(parsed.profiles) || !(name in parsed.profiles))) {
-    return `${path}: profile "${name}" is not defined`;
+    return { error: `${path}: profile "${name}" is not defined` };
   }
-  const updated = { ...parsed };
-  if (name === null || name === DEFAULT_PROFILE_NAME) {
-    delete updated.profile;
-  } else {
-    updated.profile = name;
+  if (text === "") return { isWritten: false };
+  try {
+    const updated = updateProfileText(text, name === DEFAULT_PROFILE_NAME ? null : name);
+    if (updated === text) return { isWritten: false };
+    writeFileSync(path, updated, "utf8");
+  } catch (error) {
+    return { error: `${path}: ${error instanceof Error ? error.message : String(error)}` };
   }
-  const indent = /^([ \t]+)\S/m.exec(text)?.[1] ?? "  ";
-  writeFileSync(path, `${JSON.stringify(updated, null, indent)}\n`);
-  return undefined;
+  return { isWritten: true };
 }
 
 export function emptyProfile(): ProfileDefinition {
