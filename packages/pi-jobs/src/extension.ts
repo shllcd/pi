@@ -545,6 +545,7 @@ export default function jobsExtension(pi: ExtensionAPI): void {
       if (view?.status === "running") {
         return {
           block: true,
+          terminate: true,
           reason: `Job ${view.jobId} is still running (${((Date.now() - view.startedAt) / 1000).toFixed(1)}s). ${NO_POLL}`,
         };
       }
@@ -552,7 +553,7 @@ export default function jobsExtension(pi: ExtensionAPI): void {
     if (input.action === "list") {
       const running = manager.views().filter((view) => view.status === "running");
       if (running.length > 0) {
-        return { block: true, reason: `Still running: ${running.map((view) => view.jobId).join(", ")}. ${NO_POLL}` };
+        return { block: true, terminate: true, reason: `Still running: ${running.map((view) => view.jobId).join(", ")}. ${NO_POLL}` };
       }
     }
   });
