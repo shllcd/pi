@@ -28,6 +28,14 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { JobListStatus } from "@shllcd/pi-jobs/src/api.ts";
+import {
+  createFleetBar,
+  formatDuration,
+  formatTokens,
+  statusIcon,
+  type FleetBar,
+  type FleetBarEntry,
+} from "@shllcd/pi-status/src/fleet.ts";
 
 export type AgentStatus = "queued" | "running" | "completed" | "failed" | "stopped";
 
@@ -89,8 +97,6 @@ export interface AgentNavigationSource {
 type RosterEntry = { kind: "main" } | { kind: "agent"; agent: NavigableAgent; prefix: string } | { kind: "job"; job: NavigableJob };
 type ItemEntry = Exclude<RosterEntry, { kind: "main" }>;
 
-const WIDGET_KEY = "pi-agents-fleet";
-const MAX_VISIBLE_ROWS = 5;
 const RESULT_MAX_CHARS = 16_000;
 const CHROME_LINES = 7;
 const FULLSCREEN_CHROME_LINES = 5;
@@ -100,17 +106,16 @@ function entryKey(entry: RosterEntry): string {
   return entry.kind === "agent" ? `agent:${entry.agent.id}` : `job:${entry.job.id}`;
 }
 
+function isCompletedEntry(entry: RosterEntry): boolean {
+  if (entry.kind === "agent") return entry.agent.status === "completed";
+  if (entry.kind === "job") return entry.job.status === "completed";
+  return false;
+}
+
 function jobDuration(job: NavigableJob): number {
   if (job.durationMs !== undefined) return job.durationMs;
   if (job.startedAt === undefined) return 0;
   return Math.max(0, (job.completedAt ?? Date.now()) - job.startedAt);
-}
-
-function statusIcon(status: string, theme: Theme): string {
-  if (status === "running") return theme.fg("accent", "●");
-  if (status === "completed") return theme.fg("success", "✓");
-  if (status === "failed" || status === "timed_out") return theme.fg("error", "✗");
-  return theme.fg("dim", "○");
 }
 
 function orderedAgents(agents: readonly NavigableAgent[]): Array<{ agent: NavigableAgent; prefix: string }> {
@@ -134,28 +139,6 @@ function orderedAgents(agents: readonly NavigableAgent[]): Array<{ agent: Naviga
   };
   for (const root of roots) visit(root, 0);
   return ordered;
-}
-
-function formatDuration(durationMs: number): string {
-  const seconds = Math.max(0, Math.round(durationMs / 1000));
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m${seconds % 60}s`;
-  return `${Math.floor(minutes / 60)}h${minutes % 60}m`;
-}
-
-function formatTokens(count: number): string {
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
-  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
-  return `${count}`;
-}
-
-function rightAlign(left: string, right: string, width: number): string {
-  const rightWidth = visibleWidth(right);
-  const maxLeft = Math.max(0, width - rightWidth - 1);
-  const clampedLeft = truncateToWidth(left, maxLeft);
-  const gap = Math.max(1, width - visibleWidth(clampedLeft) - rightWidth);
-  return truncateToWidth(clampedLeft + " ".repeat(gap) + right, width);
 }
 
 function conversationOverlayOptions(tui?: TUI): OverlayOptions {
@@ -684,11 +667,9 @@ class ConversationView implements Component {
 export class AgentNavigator {
   private readonly source: AgentNavigationSource;
   private ui: ExtensionUIContext | undefined;
-  private widgetTui: TUI | undefined;
+  private bar: FleetBar | undefined;
   private inputUnsub: (() => void) | undefined;
-  private widgetRegistered = false;
   private attached = false;
-  private listVisible = true;
   private active = false;
   private selectedIndex = 0;
   private selectedKey: string | undefined;
@@ -698,7 +679,6 @@ export class AgentNavigator {
   private viewerOpen = false;
   private viewerRender: (() => void) | undefined;
   private viewerClose: (() => void) | undefined;
-  private lineRoster: Array<string | undefined> = [];
 
   constructor(source: AgentNavigationSource) {
     this.source = source;
@@ -716,6 +696,14 @@ export class AgentNavigator {
     this.detach();
     this.ui = ctx.ui;
     this.attached = true;
+    this.bar = createFleetBar(ctx.ui, {
+      entries: () => this.fleetEntries(),
+      cursorIndex: () => this.hoverIndex ?? (this.active ? Math.min(this.selectedIndex, this.barRoster().length - 1) : undefined),
+      selectedIndex: () => this.selectedIndex,
+      viewingKey: () => this.viewingKey,
+      isActive: () => this.active,
+      onMouse: (event) => this.handleMouse(event),
+    });
     this.inputUnsub = ctx.ui.onTerminalInput((data) => this.handleInput(data));
     this.refresh();
   }
@@ -729,57 +717,30 @@ export class AgentNavigator {
     this.viewingKey = undefined;
     this.inputUnsub?.();
     this.inputUnsub = undefined;
-    if (this.ui !== undefined && this.widgetRegistered) this.ui.setWidget(WIDGET_KEY, undefined);
-    this.widgetRegistered = false;
-    this.widgetTui = undefined;
+    this.closeBar();
+    this.bar?.dispose();
+    this.bar = undefined;
     this.ui = undefined;
     this.attached = false;
-    this.listVisible = true;
-    this.active = false;
-    this.hoverIndex = undefined;
-    this.selectedIndex = 0;
-    this.selectedKey = undefined;
-    this.lineRoster = [];
   }
 
   refresh(): void {
     if (this.ui === undefined || !this.attached) return;
-    const roster = this.roster();
-    if (roster.length <= 1 || !this.listVisible) {
-      if (this.widgetRegistered) {
-        this.ui.setWidget(WIDGET_KEY, undefined);
-        this.widgetRegistered = false;
-        this.widgetTui = undefined;
-      }
-      this.active = false;
-      this.hoverIndex = undefined;
-      this.selectedIndex = 0;
-      this.selectedKey = undefined;
-      this.lineRoster = [];
-      this.viewerRender?.();
-      return;
-    }
-    this.clampSelection(roster);
-    if (!this.widgetRegistered) {
-      this.ui.setWidget(
-        WIDGET_KEY,
-        (tui, theme) => {
-          this.widgetTui = tui;
-          return {
-            render: (width) => this.renderBar(width, theme),
-            invalidate: () => {
-              this.lineRoster = [];
-            },
-            handleMouse: (event) => this.handleMouse(event),
-          };
-        },
-        { placement: "belowEditor" },
-      );
-      this.widgetRegistered = true;
-    } else {
-      this.widgetTui?.requestRender();
-    }
+    this.clampSelection(this.barRoster());
+    this.bar?.refresh();
     this.viewerRender?.();
+  }
+
+  private openBar(): void {
+    this.bar?.show();
+  }
+
+  private closeBar(): void {
+    this.bar?.hide();
+    this.active = false;
+    this.hoverIndex = undefined;
+    this.selectedIndex = 0;
+    this.selectedKey = undefined;
   }
 
   async showAgents(ui: ExtensionUIContext): Promise<void> {
@@ -816,6 +777,10 @@ export class AgentNavigator {
     ];
   }
 
+  private barRoster(): RosterEntry[] {
+    return this.roster().filter((entry) => !isCompletedEntry(entry));
+  }
+
   private clampSelection(roster: readonly RosterEntry[]): void {
     if (this.selectedKey !== undefined && this.selectedIndex === this.selectedKeyIndex) {
       const index = roster.findIndex((entry) => entryKey(entry) === this.selectedKey);
@@ -835,7 +800,7 @@ export class AgentNavigator {
     this.active = false;
     this.selectedIndex = 0;
     this.hoverIndex = undefined;
-    this.clampSelection(this.roster());
+    this.clampSelection(this.barRoster());
     this.refresh();
   }
 
@@ -848,18 +813,22 @@ export class AgentNavigator {
       if (this.active) this.deactivate();
       return undefined;
     }
-    const roster = this.roster();
-    if (matchesKey(data, "left") && roster.length > 1 && this.ui.getEditorText() === "") {
-      this.listVisible = !this.listVisible;
-      this.active = false;
-      this.hoverIndex = undefined;
-      this.selectedIndex = 0;
-      this.selectedKey = undefined;
-      this.refresh();
-      return { consume: true };
+    const roster = this.barRoster();
+    if (matchesKey(data, "left") && this.ui.getEditorText() === "") {
+      if (this.bar?.isOpen()) {
+        this.closeBar();
+        this.refresh();
+        return { consume: true };
+      }
+      if (roster.length > 1) {
+        this.openBar();
+        this.refresh();
+        return { consume: true };
+      }
     }
     if (!this.active) {
-      if (this.listVisible && matchesKey(data, "down") && roster.length > 1 && this.ui.getEditorText() === "") {
+      if (matchesKey(data, "down") && roster.length > 1 && this.ui.getEditorText() === "") {
+        this.openBar();
         this.active = true;
         this.selectedIndex = 0;
         this.clampSelection(roster);
@@ -899,19 +868,18 @@ export class AgentNavigator {
 
   private handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (this.ui === undefined || this.viewerOpen || !this.editorHasFocus()) return undefined;
-    const key = this.lineRoster[event.y];
-    const index = this.indexForKey(key);
+    const index = this.bar?.hitTest(event.y) ?? -1;
     if (event.type === "move") {
       if (this.hoverIndex === index) return undefined;
       this.hoverIndex = index >= 0 ? index : undefined;
-      this.widgetTui?.requestRender();
+      this.bar?.refresh();
       return { handled: true, render: true };
     }
     if (index < 0 || event.button !== "left") return undefined;
     if (event.type === "press") return { handled: true, render: false };
     if (event.type === "click") {
       this.hoverIndex = undefined;
-      const roster = this.roster();
+      const roster = this.barRoster();
       const entry = roster[index];
       if (entry === undefined) return undefined;
       this.selectedIndex = index;
@@ -923,13 +891,8 @@ export class AgentNavigator {
     return undefined;
   }
 
-  private indexForKey(key: string | undefined): number {
-    if (key === undefined) return -1;
-    return this.roster().findIndex((entry) => entryKey(entry) === key);
-  }
-
   private editorHasFocus(): boolean {
-    const tui = this.widgetTui;
+    const tui = this.bar?.tui();
     if (tui === undefined) return true;
     const runtime = tui as unknown as {
       getFocusedComponent?: () => Component | null;
@@ -942,7 +905,7 @@ export class AgentNavigator {
   }
 
   private openSelected(): void {
-    const entry = this.roster()[this.selectedIndex];
+    const entry = this.barRoster()[this.selectedIndex];
     if (entry === undefined) return;
     if (entry.kind === "main") {
       this.deactivate();
@@ -997,69 +960,29 @@ export class AgentNavigator {
     });
   }
 
-  private renderBar(width: number, theme: Theme): string[] {
-    const roster = this.roster();
-    if (!this.listVisible || roster.length <= 1) {
-      this.lineRoster = [];
-      return [];
-    }
-    const lines: string[] = [];
-    const keys: Array<string | undefined> = [];
-    const push = (line: string, key?: string): void => {
-      lines.push(truncateToWidth(line, width));
-      keys.push(key);
-    };
-    const hint = this.active ? "↑↓ select · enter view · esc back · ← hide" : "← hide list · ↓ navigate";
-    push(`  ${theme.fg("dim", hint)}`);
-    push("");
-    const cursor = this.hoverIndex ?? (this.active ? Math.min(this.selectedIndex, roster.length - 1) : undefined);
-    const mainSelected = cursor === 0;
-    const mainGutter = mainSelected ? theme.fg("accent", "❯ ") : "  ";
-    const mainDot = this.viewingKey === undefined ? theme.fg("accent", "●") : theme.fg("dim", "○");
-    const mainLabel = mainSelected ? theme.bold(theme.fg("text", "main")) : theme.fg("muted", "main");
-    push(`${mainGutter}${mainDot} ${mainLabel}`, "main");
-    const entries = roster.slice(1);
-    const effectiveIndex = cursor ?? this.selectedIndex;
-    let start = 0;
-    if (effectiveIndex > 0) {
-      const selectedAgentIndex = effectiveIndex - 1;
-      start = Math.max(0, Math.min(selectedAgentIndex - Math.floor(MAX_VISIBLE_ROWS / 2), entries.length - MAX_VISIBLE_ROWS));
-    }
-    const end = Math.min(entries.length, start + MAX_VISIBLE_ROWS);
-    if (start > 0) push(rightAlign("", theme.fg("dim", `↑ ${start} more`), width));
-    for (let offset = start; offset < end; offset += 1) {
-      const entry = entries[offset];
-      if (entry === undefined || entry.kind === "main") continue;
-      const rosterIndex = offset + 1;
-      const selected = cursor === rosterIndex;
-      const gutter = selected ? theme.fg("accent", "❯ ") : "  ";
-      const key = entryKey(entry);
-      const dot = key === this.viewingKey ? theme.fg("accent", "●") : theme.fg("dim", "○");
-      if (entry.kind === "agent") {
-        const prefix = entry.prefix === "" ? "" : theme.fg("dim", entry.prefix);
-        const type = selected ? theme.bold(theme.fg("text", entry.agent.type)) : theme.fg("muted", entry.agent.type);
-        const label = singleLine(entry.agent.description);
-        const description = selected ? theme.fg("text", label) : theme.fg("muted", label);
-        const elapsed = formatDuration((entry.agent.completedAt ?? Date.now()) - entry.agent.startedAt);
-        const stats = `${entry.agent.status} · ${elapsed} · ${formatTokens(entry.agent.usage.totalTokens)}`;
-        const left = `${gutter}${prefix}${dot} ${type}  ${description}`;
-        const right = selected ? theme.fg("text", stats) : theme.fg("dim", stats);
-        push(rightAlign(left, right, width), key);
-      } else {
-        const type = selected ? theme.bold(theme.fg("text", entry.job.id)) : theme.fg("muted", entry.job.id);
-        const label = singleLine(entry.job.command === "" ? "(no command)" : entry.job.command);
-        const description = selected ? theme.fg("text", label) : theme.fg("muted", label);
-        const elapsed = formatDuration(jobDuration(entry.job));
-        const stats = `${entry.job.status} · ${elapsed}`;
-        const left = `${gutter}${dot} ${type}  ${description}`;
-        const right = selected ? theme.fg("text", stats) : theme.fg("dim", stats);
-        push(rightAlign(left, right, width), key);
-      }
-    }
-    const hiddenBelow = entries.length - end;
-    if (hiddenBelow > 0) push(rightAlign("", theme.fg("dim", `↓ ${hiddenBelow} more`), width));
-    push("");
-    this.lineRoster = keys;
-    return lines;
+  private fleetEntries(): FleetBarEntry[] {
+    return this.barRoster()
+      .filter((entry): entry is ItemEntry => entry.kind !== "main")
+      .map((entry): FleetBarEntry => {
+        if (entry.kind === "agent") {
+          return {
+            key: entryKey(entry),
+            indent: entry.prefix,
+            title: entry.agent.type,
+            description: singleLine(entry.agent.description),
+            status: entry.agent.status,
+            elapsedMs: (entry.agent.completedAt ?? Date.now()) - entry.agent.startedAt,
+            tokens: entry.agent.usage.totalTokens,
+          };
+        }
+        return {
+          key: entryKey(entry),
+          indent: "",
+          title: entry.job.id,
+          description: singleLine(entry.job.command === "" ? "(no command)" : entry.job.command),
+          status: entry.job.status,
+          elapsedMs: jobDuration(entry.job),
+        };
+      });
   }
 }

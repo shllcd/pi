@@ -11,7 +11,8 @@
     "access": "public"
   },
   "dependencies": {
-    "@shllcd/pi-jobs": "workspace:*"
+    "@shllcd/pi-jobs": "workspace:*",
+    "@shllcd/pi-status": "workspace:*"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
