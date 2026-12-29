@@ -1,1 +1,1 @@
-export { default } from "@shllcd/pi-bash/src/extension.ts";
+export { default } from "@shllcd/pi-bash";

@@ -1,7 +1,7 @@
 import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult, type TUI } from "@earendil-works/pi-tui";
 
-const WIDGET_KEY = "pi-agents-fleet";
+const WIDGET_KEY = "pi-fleet";
 const MAX_VISIBLE_ROWS = 5;
 
 export interface FleetBarEntry {
@@ -14,7 +14,7 @@ export interface FleetBarEntry {
   tokens?: number;
 }
 
-export interface FleetBarOptions {
+interface FleetBarOptions {
   entries: () => readonly FleetBarEntry[];
   cursorIndex: () => number | undefined;
   selectedIndex: () => number;

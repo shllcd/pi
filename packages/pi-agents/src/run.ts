@@ -17,9 +17,9 @@ import {
 import { buildChildPrompt, buildChildSystemPrompt, type AgentDefinition, type AgentThinkingLevel } from "./agents.ts";
 import { cleanupWorktree, createWorktree, type WorktreeInfo } from "./worktree.ts";
 
-export type RunStatus = "completed" | "failed" | "stopped";
+type RunStatus = "completed" | "failed" | "stopped";
 
-export interface RunOptions {
+interface RunOptions {
   pi: ExtensionAPI;
   ctx: ExtensionContext;
   definition: AgentDefinition;
@@ -36,7 +36,6 @@ export interface RunOptions {
   signal?: AbortSignal;
   selfPath: string;
   registerNested: (childPi: ExtensionAPI, cwd: string) => void;
-  onProgress?: (text: string) => void;
   onSession?: (session: AgentSession | undefined) => void;
 }
 
@@ -68,7 +67,7 @@ export function emptyUsage(): Usage {
   };
 }
 
-export function addUsage(target: Usage, usage: Usage | undefined): void {
+function addUsage(target: Usage, usage: Usage | undefined): void {
   if (usage === undefined) return;
   target.input += usage.input;
   target.output += usage.output;
@@ -228,9 +227,6 @@ export async function runChild(options: RunOptions): Promise<RunOutcome> {
   const unsubscribe = session.subscribe((event) => {
     if (event.type === "turn_end") turns += 1;
     if (event.type === "tool_execution_start") toolUses += 1;
-    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-      options.onProgress?.(event.assistantMessageEvent.delta);
-    }
   });
   const priorMessageCount = session.messages.length;
   let thrown: unknown;

@@ -1,4 +1,4 @@
-import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   AssistantMessageComponent,
   getMarkdownTheme,
@@ -7,8 +7,6 @@ import {
   type ExtensionContext,
   type ExtensionUIContext,
   type Theme,
-  type ToolDefinition,
-  type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
 import {
   isKeyRelease,
@@ -27,74 +25,20 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import type { JobListStatus } from "@shllcd/pi-jobs/src/api.ts";
-import {
-  createFleetBar,
-  formatDuration,
-  formatTokens,
-  statusIcon,
-  type FleetBar,
-  type FleetBarEntry,
-} from "@shllcd/pi-status/src/fleet.ts";
+import type { AgentConversation, AgentSummary, ConversationMessage } from "@shllcd/pi-agents/api";
+import type { ProcessSummary } from "@shllcd/pi-bash/api";
 
-export type AgentStatus = "queued" | "running" | "completed" | "failed" | "stopped";
+import { createFleetBar, formatDuration, formatTokens, statusIcon, type FleetBar, type FleetBarEntry } from "./fleet-bar.ts";
 
-export interface NavigableAgent {
-  id: string;
-  type: string;
-  description: string;
-  status: AgentStatus;
-  depth: number;
-  startedAt: number;
-  completedAt?: number;
-  error?: string;
-  provider?: string;
-  modelId?: string;
-  thinkingLevel?: string;
-  usage: Usage;
-  parentAgentId?: string;
-}
-
-export interface NavigableJob {
-  id: string;
-  command: string;
-  status: JobListStatus;
-  startedAt?: number;
-  completedAt?: number;
-  durationMs?: number;
-}
-
-export interface ConversationMessage {
-  role: string;
-  content?: unknown;
-  command?: string;
-  output?: string;
-  toolCallId?: string;
-  toolName?: string;
-  details?: unknown;
-  isError?: boolean;
-  stopReason?: string;
-  errorMessage?: string;
-  durationMs?: number;
-  timestamp?: number;
-}
-
-export interface AgentConversation {
-  messages(): readonly ConversationMessage[];
-  subscribe(listener: () => void): () => void;
-  cwd(): string;
-  resolveTool(name: string): ToolRenderers | ToolDefinition<any, any, any> | undefined;
-}
-
-export interface AgentNavigationSource {
-  listAgents(): readonly NavigableAgent[];
-  listJobs?: () => readonly NavigableJob[];
+interface NavigationSource {
+  listAgents(): readonly AgentSummary[];
+  listProcesses(): readonly ProcessSummary[];
   openConversation(agentId: string): AgentConversation | undefined;
-  openJob?: (jobId: string) => AgentConversation | undefined;
+  openProcess(processId: string): AgentConversation | undefined;
   hideThinkingBlock?: () => boolean;
 }
 
-type RosterEntry = { kind: "main" } | { kind: "agent"; agent: NavigableAgent; prefix: string } | { kind: "job"; job: NavigableJob };
+type RosterEntry = { kind: "main" } | { kind: "agent"; agent: AgentSummary; prefix: string } | { kind: "process"; process: ProcessSummary };
 type ItemEntry = Exclude<RosterEntry, { kind: "main" }>;
 
 const RESULT_MAX_CHARS = 16_000;
@@ -103,26 +47,26 @@ const FULLSCREEN_CHROME_LINES = 5;
 
 function entryKey(entry: RosterEntry): string {
   if (entry.kind === "main") return "main";
-  return entry.kind === "agent" ? `agent:${entry.agent.id}` : `job:${entry.job.id}`;
+  return entry.kind === "agent" ? `agent:${entry.agent.id}` : `process:${entry.process.processId}`;
 }
 
 function isCompletedEntry(entry: RosterEntry): boolean {
   if (entry.kind === "agent") return entry.agent.status === "completed";
-  if (entry.kind === "job") return entry.job.status === "completed";
+  if (entry.kind === "process") return entry.process.status === "completed";
   return false;
 }
 
-function jobDuration(job: NavigableJob): number {
-  if (job.durationMs !== undefined) return job.durationMs;
-  if (job.startedAt === undefined) return 0;
-  return Math.max(0, (job.completedAt ?? Date.now()) - job.startedAt);
+function processDuration(process: ProcessSummary): number {
+  if (process.durationMs !== undefined) return process.durationMs;
+  if (process.startedAt === undefined) return 0;
+  return Math.max(0, (process.finishedAt ?? Date.now()) - process.startedAt);
 }
 
-function orderedAgents(agents: readonly NavigableAgent[]): Array<{ agent: NavigableAgent; prefix: string }> {
+function orderedAgents(agents: readonly AgentSummary[]): Array<{ agent: AgentSummary; prefix: string }> {
   const sorted = [...agents].sort((left, right) => left.startedAt - right.startedAt);
   const ids = new Set(sorted.map((agent) => agent.id));
-  const children = new Map<string, NavigableAgent[]>();
-  const roots: NavigableAgent[] = [];
+  const children = new Map<string, AgentSummary[]>();
+  const roots: AgentSummary[] = [];
   for (const agent of sorted) {
     if (agent.parentAgentId !== undefined && ids.has(agent.parentAgentId)) {
       const siblings = children.get(agent.parentAgentId) ?? [];
@@ -132,8 +76,8 @@ function orderedAgents(agents: readonly NavigableAgent[]): Array<{ agent: Naviga
       roots.push(agent);
     }
   }
-  const ordered: Array<{ agent: NavigableAgent; prefix: string }> = [];
-  const visit = (agent: NavigableAgent, depth: number): void => {
+  const ordered: Array<{ agent: AgentSummary; prefix: string }> = [];
+  const visit = (agent: AgentSummary, depth: number): void => {
     ordered.push({ agent, prefix: depth === 0 ? "" : `${"  ".repeat(depth - 1)}└ ` });
     for (const child of children.get(agent.id) ?? []) visit(child, depth + 1);
   };
@@ -244,8 +188,8 @@ function toolResultContent(message: ConversationMessage): Array<{ type: string; 
 
 class ConversationView implements Component {
   private readonly tui: TUI;
-  private readonly source: AgentNavigationSource;
-  private readonly agentId: string;
+  private readonly source: NavigationSource;
+  private readonly itemId: string;
   private readonly conversation: AgentConversation;
   private readonly theme: Theme;
   private readonly keybindings: KeybindingsManager;
@@ -274,8 +218,8 @@ class ConversationView implements Component {
 
   constructor(
     tui: TUI,
-    source: AgentNavigationSource,
-    agentId: string,
+    source: NavigationSource,
+    itemId: string,
     conversation: AgentConversation,
     theme: Theme,
     keybindings: KeybindingsManager,
@@ -284,7 +228,7 @@ class ConversationView implements Component {
   ) {
     this.tui = tui;
     this.source = source;
-    this.agentId = agentId;
+    this.itemId = itemId;
     this.conversation = conversation;
     this.theme = theme;
     this.keybindings = keybindings;
@@ -313,22 +257,22 @@ class ConversationView implements Component {
     this.maxScroll = Math.max(0, content.length - this.viewportHeight);
     if (this.follow) this.scrollOffset = this.maxScroll;
     else this.scrollOffset = Math.min(this.scrollOffset, this.maxScroll);
-    const agent = this.source.listAgents().find((entry) => entry.id === this.agentId);
-    const job = agent === undefined ? this.source.listJobs?.().find((entry) => entry.id === this.agentId) : undefined;
-    const status = job?.status ?? agent?.status ?? "stopped";
+    const agent = this.source.listAgents().find((entry) => entry.id === this.itemId);
+    const processEntry = agent === undefined ? this.source.listProcesses().find((entry) => entry.processId === this.itemId) : undefined;
+    const status = processEntry?.status ?? agent?.status ?? "stopped";
     const icon = statusIcon(status, theme);
     const header =
-      job !== undefined
-        ? `${icon} ${theme.bold(job.id)}  ${theme.fg("muted", singleLine(job.command === "" ? "(no command)" : job.command))}`
-        : `${icon} ${theme.bold(agent?.type ?? "agent")}  ${theme.fg("muted", singleLine(agent?.description ?? this.agentId))}`;
+      processEntry !== undefined
+        ? `${icon} ${theme.bold(processEntry.processId)}  ${theme.fg("muted", singleLine(processEntry.command === "" ? "(no command)" : processEntry.command))}`
+        : `${icon} ${theme.bold(agent?.type ?? "agent")}  ${theme.fg("muted", singleLine(agent?.description ?? this.itemId))}`;
     const metaParts: string[] = [];
-    if (job !== undefined) {
-      metaParts.push(job.status);
-      metaParts.push(formatDuration(jobDuration(job)));
+    if (processEntry !== undefined) {
+      metaParts.push(processEntry.status);
+      metaParts.push(formatDuration(processDuration(processEntry)));
     } else if (agent !== undefined) {
       metaParts.push(agent.status);
       metaParts.push(formatDuration((agent.completedAt ?? Date.now()) - agent.startedAt));
-      metaParts.push(`${formatTokens(agent.usage.totalTokens)} tokens`);
+      metaParts.push(`${formatTokens(agent.tokens)} tokens`);
       if (agent.modelId !== undefined) metaParts.push(agent.provider === undefined ? agent.modelId : `${agent.provider}/${agent.modelId}`);
       if (agent.thinkingLevel !== undefined) metaParts.push(`thinking ${agent.thinkingLevel}`);
       if (agent.error !== undefined) metaParts.push(`error: ${singleLine(agent.error)}`);
@@ -664,8 +608,8 @@ class ConversationView implements Component {
   }
 }
 
-export class AgentNavigator {
-  private readonly source: AgentNavigationSource;
+export class Navigator {
+  private readonly source: NavigationSource;
   private ui: ExtensionUIContext | undefined;
   private bar: FleetBar | undefined;
   private inputUnsub: (() => void) | undefined;
@@ -680,7 +624,7 @@ export class AgentNavigator {
   private viewerRender: (() => void) | undefined;
   private viewerClose: (() => void) | undefined;
 
-  constructor(source: AgentNavigationSource) {
+  constructor(source: NavigationSource) {
     this.source = source;
   }
 
@@ -743,11 +687,11 @@ export class AgentNavigator {
     this.selectedKey = undefined;
   }
 
-  async showAgents(ui: ExtensionUIContext): Promise<void> {
+  async show(ui: ExtensionUIContext): Promise<void> {
     while (true) {
       const items = this.roster().filter((entry): entry is ItemEntry => entry.kind !== "main");
       if (items.length === 0) {
-        ui.notify("No agents or jobs.", "info");
+        ui.notify("No agents or processes.", "info");
         return;
       }
       const labels = items.map((entry, index) => {
@@ -755,10 +699,10 @@ export class AgentNavigator {
           const elapsed = formatDuration((entry.agent.completedAt ?? Date.now()) - entry.agent.startedAt);
           return `${index + 1}. ${singleLine(entry.agent.type)} — ${singleLine(entry.agent.description)} · ${entry.agent.status} · ${elapsed}`;
         }
-        const elapsed = formatDuration(jobDuration(entry.job));
-        return `${index + 1}. ${singleLine(entry.job.id)} — ${singleLine(entry.job.command)} · ${entry.job.status} · ${elapsed}`;
+        const elapsed = formatDuration(processDuration(entry.process));
+        return `${index + 1}. ${singleLine(entry.process.processId)} — ${singleLine(entry.process.command)} · ${entry.process.status} · ${elapsed}`;
       });
-      const selected = await ui.select("Agents", labels);
+      const selected = await ui.select("Agents and processes", labels);
       if (selected === undefined) return;
       const index = labels.indexOf(selected);
       const entry = items[index];
@@ -769,11 +713,11 @@ export class AgentNavigator {
 
   private roster(): RosterEntry[] {
     const agents = orderedAgents(this.source.listAgents());
-    const jobs = this.source.listJobs?.() ?? [];
+    const processes = this.source.listProcesses();
     return [
       { kind: "main" },
       ...agents.map(({ agent, prefix }) => ({ kind: "agent" as const, agent, prefix })),
-      ...jobs.map((job) => ({ kind: "job" as const, job })),
+      ...processes.map((process) => ({ kind: "process" as const, process })),
     ];
   }
 
@@ -917,13 +861,13 @@ export class AgentNavigator {
 
   private openEntry(ui: ExtensionUIContext, entry: ItemEntry): Promise<void> {
     if (this.viewerOpen) return Promise.resolve();
-    const itemId = entry.kind === "agent" ? entry.agent.id : entry.job.id;
-    const conversation = entry.kind === "agent" ? this.source.openConversation(itemId) : this.source.openJob?.(itemId);
+    const itemId = entry.kind === "agent" ? entry.agent.id : entry.process.processId;
+    const conversation = entry.kind === "agent" ? this.source.openConversation(itemId) : this.source.openProcess(itemId);
     if (conversation === undefined) {
       if (entry.kind === "agent") {
         ui.notify(`Agent "${singleLine(entry.agent.description || itemId)}" (${entry.agent.status}) has no conversation to view.`, "info");
       } else {
-        ui.notify(`Job "${singleLine(entry.job.command || itemId)}" (${entry.job.status}) has no output to view.`, "info");
+        ui.notify(`Process "${singleLine(entry.process.command || itemId)}" (${entry.process.status}) has no output to view.`, "info");
       }
       return Promise.resolve();
     }
@@ -972,16 +916,16 @@ export class AgentNavigator {
             description: singleLine(entry.agent.description),
             status: entry.agent.status,
             elapsedMs: (entry.agent.completedAt ?? Date.now()) - entry.agent.startedAt,
-            tokens: entry.agent.usage.totalTokens,
+            tokens: entry.agent.tokens,
           };
         }
         return {
           key: entryKey(entry),
           indent: "",
-          title: entry.job.id,
-          description: singleLine(entry.job.command === "" ? "(no command)" : entry.job.command),
-          status: entry.job.status,
-          elapsedMs: jobDuration(entry.job),
+          title: entry.process.processId,
+          description: singleLine(entry.process.command === "" ? "(no command)" : entry.process.command),
+          status: entry.process.status,
+          elapsedMs: processDuration(entry.process),
         };
       });
   }

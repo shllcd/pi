@@ -5,32 +5,13 @@ import { fileURLToPath } from "node:url";
 import type { Model, Usage } from "@earendil-works/pi-ai";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
-  createBashToolDefinition,
-  createEditToolDefinition,
-  createFindToolDefinition,
-  createGrepToolDefinition,
-  createLsToolDefinition,
-  createPowerShellToolDefinition,
-  createReadToolDefinition,
-  createWriteToolDefinition,
   defineTool,
   getAgentDir,
-  SessionManager,
   type AgentSession,
   type ExtensionAPI,
   type ExtensionContext,
   type ExtensionToolContext,
-  type ToolDefinition,
-  type ToolRenderers,
 } from "@earendil-works/pi-coding-agent";
-import {
-  JOBS_REQUEST_EVENT,
-  JOBS_SNAPSHOT_EVENT,
-  type JobListStatus,
-  type JobLog,
-  type JobsRequest,
-  type JobSummary,
-} from "@shllcd/pi-jobs/src/api.ts";
 import { Type } from "typebox";
 
 import {
@@ -43,13 +24,14 @@ import {
   type AgentThinkingLevel,
 } from "./agents.ts";
 import {
-  AgentNavigator,
   type AgentConversation,
   type AgentStatus,
+  type AgentSummary,
   type ConversationMessage,
-  type NavigableAgent,
-  type NavigableJob,
-} from "./navigation.ts";
+  parseAgentStatus,
+  publishAgents,
+  serveAgents,
+} from "./api.ts";
 import { emptyUsage, runChild, type RunOutcome } from "./run.ts";
 import type { WorktreeInfo } from "./worktree.ts";
 
@@ -233,101 +215,6 @@ function failedOutcome(record: AgentRecord, error: unknown): RunOutcome {
   };
 }
 
-function builtinToolDefinition(name: string, cwd: string): ToolDefinition<any, any, any> | undefined {
-  switch (name) {
-    case "read":
-      return createReadToolDefinition(cwd);
-    case "bash":
-      return createBashToolDefinition(cwd);
-    case "edit":
-      return createEditToolDefinition(cwd);
-    case "write":
-      return createWriteToolDefinition(cwd);
-    case "grep":
-      return createGrepToolDefinition(cwd);
-    case "find":
-      return createFindToolDefinition(cwd);
-    case "ls":
-      return createLsToolDefinition(cwd);
-    case "powershell":
-      return createPowerShellToolDefinition(cwd);
-    default:
-      return undefined;
-  }
-}
-
-function readJobSummary(value: unknown): JobSummary | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const entry = value as {
-    jobId?: unknown;
-    command?: unknown;
-    status?: unknown;
-    startedAt?: unknown;
-    finishedAt?: unknown;
-    durationMs?: unknown;
-  };
-  if (typeof entry.jobId !== "string" || typeof entry.command !== "string" || typeof entry.status !== "string") return undefined;
-  return {
-    jobId: entry.jobId,
-    command: entry.command,
-    status: entry.status as JobListStatus,
-    ...(typeof entry.startedAt === "number" ? { startedAt: entry.startedAt } : {}),
-    ...(typeof entry.finishedAt === "number" ? { finishedAt: entry.finishedAt } : {}),
-    ...(typeof entry.durationMs === "number" ? { durationMs: entry.durationMs } : {}),
-  };
-}
-
-function readJobSummaries(value: unknown): readonly JobSummary[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const jobs: JobSummary[] = [];
-  for (const item of value) {
-    const job = readJobSummary(item);
-    if (job !== undefined) jobs.push(job);
-  }
-  return jobs;
-}
-
-function readJobsSnapshot(value: unknown): readonly JobSummary[] | undefined {
-  if (typeof value !== "object" || value === null || !("jobs" in value)) return undefined;
-  return readJobSummaries(value.jobs);
-}
-
-function parseJobLog(value: unknown): JobLog | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const entry = value as { command?: unknown; status?: unknown; output?: unknown };
-  if (typeof entry.command !== "string" || typeof entry.status !== "string" || typeof entry.output !== "string") return undefined;
-  return { command: entry.command, status: entry.status as JobListStatus, output: entry.output };
-}
-
-function jobConversationMessage(log: JobLog): ConversationMessage {
-  return { role: "bashExecution", command: log.command, output: log.output };
-}
-
-function openPersistedConversation(sessionFile: string): AgentConversation | undefined {
-  try {
-    const manager = SessionManager.open(sessionFile);
-    const messages = manager
-      .getBranch()
-      .flatMap((entry) => (entry.type === "message" ? [entry.message as unknown as ConversationMessage] : []));
-    const cwd = manager.getCwd();
-    const definitions = new Map<string, ToolRenderers | ToolDefinition<any, any, any>>();
-    return {
-      messages: () => messages,
-      subscribe: () => () => undefined,
-      cwd: () => cwd,
-      resolveTool: (name) => {
-        const existing = definitions.get(name);
-        if (existing !== undefined) return existing;
-        const definition = builtinToolDefinition(name, cwd);
-        if (definition !== undefined) definitions.set(name, definition);
-        return definition;
-      },
-    };
-  } catch {
-    return undefined;
-  }
-}
-
 function persistedStart(record: AgentRecord): Record<string, unknown> {
   return {
     event: "start",
@@ -428,7 +315,8 @@ class AgentManager {
       if (typeof data.modelId === "string") record.modelId = data.modelId;
       if (typeof data.thinkingLevel === "string") record.thinkingLevel = data.thinkingLevel as AgentThinkingLevel;
       if (data.event === "finish") {
-        if (typeof data.status === "string") record.status = data.status as AgentStatus;
+        const status = parseAgentStatus(data.status);
+        if (status !== undefined) record.status = status;
         record.error = typeof data.error === "string" ? data.error : undefined;
       }
       if (data.event === "start") {
@@ -441,7 +329,7 @@ class AgentManager {
     this.changed();
   }
 
-  listAgents(): readonly NavigableAgent[] {
+  listAgents(): readonly AgentSummary[] {
     return [...this.records.values()].map((record) => ({
       id: record.id,
       type: record.type,
@@ -449,30 +337,26 @@ class AgentManager {
       status: record.status,
       depth: record.depth,
       startedAt: record.startedAt,
-      usage: record.usage,
+      tokens: record.usage.totalTokens,
       ...(record.completedAt !== undefined ? { completedAt: record.completedAt } : {}),
       ...(record.error !== undefined ? { error: record.error } : {}),
       ...(record.provider !== undefined ? { provider: record.provider } : {}),
       ...(record.modelId !== undefined ? { modelId: record.modelId } : {}),
       ...(record.thinkingLevel !== undefined ? { thinkingLevel: record.thinkingLevel } : {}),
       ...(record.parentAgentId !== undefined ? { parentAgentId: record.parentAgentId } : {}),
+      ...(record.sessionFile !== undefined ? { sessionFile: record.sessionFile } : {}),
     }));
   }
 
-  openConversation(agentId: string): AgentConversation | undefined {
-    const record = this.records.get(agentId);
-    if (record === undefined) return undefined;
-    if (record.session !== undefined) {
-      const session = record.session;
-      return {
-        messages: () => session.messages as unknown as readonly ConversationMessage[],
-        subscribe: (listener) => session.subscribe(() => listener()),
-        cwd: () => session.sessionManager.getCwd(),
-        resolveTool: (name) => session.extensionRunner.resolveToolRenderers(name, () => session.getToolDefinition(name)),
-      };
-    }
-    if (record.sessionFile === undefined || !existsSync(record.sessionFile)) return undefined;
-    return openPersistedConversation(record.sessionFile);
+  liveConversation(agentId: string): AgentConversation | undefined {
+    const session = this.records.get(agentId)?.session;
+    if (session === undefined) return undefined;
+    return {
+      messages: () => session.messages as unknown as readonly ConversationMessage[],
+      subscribe: (listener) => session.subscribe(() => listener()),
+      cwd: () => session.sessionManager.getCwd(),
+      resolveTool: (name) => session.extensionRunner.resolveToolRenderers(name, () => session.getToolDefinition(name)),
+    };
   }
 
   async executeAgent(
@@ -946,104 +830,11 @@ function registerTools(pi: ExtensionAPI, runtime: AgentRuntime, cwd: string): vo
 
 export default function agentsExtension(pi: ExtensionAPI): void {
   const manager = new AgentManager(pi);
-  let jobs: readonly JobSummary[] = [];
-  const navigation = new AgentNavigator({
-    listAgents: () => manager.listAgents(),
-    listJobs: () =>
-      jobs.map((job): NavigableJob => ({
-        id: job.jobId,
-        command: job.command,
-        status: job.status,
-        ...(job.startedAt === undefined ? {} : { startedAt: job.startedAt }),
-        ...(job.finishedAt === undefined ? {} : { completedAt: job.finishedAt }),
-        ...(job.durationMs === undefined ? {} : { durationMs: job.durationMs }),
-      })),
-    openConversation: (agentId) => manager.openConversation(agentId),
-    openJob: (jobId) => openJobConversation(jobId),
-    hideThinkingBlock: () => pi.getSettings().hideThinkingBlock ?? false,
-  });
-
-  function loadJobLog(jobId: string): JobLog | undefined {
-    let log: JobLog | undefined;
-    const request: JobsRequest = {
-      kind: "log",
-      jobId,
-      reply: (value) => {
-        log = parseJobLog(value);
-      },
-    };
-    pi.events.emit(JOBS_REQUEST_EVENT, request);
-    return log;
-  }
-
-  function openJobConversation(jobId: string): AgentConversation | undefined {
-    const initial = loadJobLog(jobId);
-    if (initial === undefined) return undefined;
-    let message = jobConversationMessage(initial);
-    const listeners = new Set<() => void>();
-    let unsubscribeSnapshot: (() => void) | undefined;
-    const refresh = (): void => {
-      const next = loadJobLog(jobId);
-      if (next === undefined) return;
-      const updated = jobConversationMessage(next);
-      if (updated.command === message.command && updated.output === message.output) return;
-      message = updated;
-      for (const listener of listeners) listener();
-    };
-    return {
-      messages: () => [message],
-      subscribe: (listener) => {
-        listeners.add(listener);
-        if (unsubscribeSnapshot === undefined) unsubscribeSnapshot = pi.events.on(JOBS_SNAPSHOT_EVENT, refresh);
-        return () => {
-          listeners.delete(listener);
-          if (listeners.size === 0) {
-            unsubscribeSnapshot?.();
-            unsubscribeSnapshot = undefined;
-          }
-        };
-      },
-      cwd: () => process.cwd(),
-      resolveTool: () => undefined,
-    };
-  }
-
-  pi.events.on(JOBS_SNAPSHOT_EVENT, (value) => {
-    const next = readJobsSnapshot(value);
-    if (next === undefined) return;
-    jobs = next;
-    navigation.refresh();
-  });
-
-  function requestJobs(): void {
-    const request: JobsRequest = {
-      kind: "list",
-      reply: (value) => {
-        const next = readJobSummaries(value);
-        if (next === undefined) return;
-        jobs = next;
-        navigation.refresh();
-      },
-    };
-    pi.events.emit(JOBS_REQUEST_EVENT, request);
-  }
-
-  manager.onChange = () => navigation.refresh();
+  manager.onChange = () => publishAgents(pi, manager.listAgents());
+  serveAgents(pi, { list: () => manager.listAgents(), conversation: (agentId) => manager.liveConversation(agentId) });
   const runtime: AgentRuntime = { manager, depth: 0, forked: false };
-  pi.registerCommand("agents", {
-    description: "Browse agent conversations",
-    handler: async (_args, ctx) => {
-      if (ctx.mode !== "tui") {
-        ctx.ui.notify("Agent conversation navigation requires interactive mode.", "info");
-        return;
-      }
-      await navigation.showAgents(ctx.ui);
-    },
-  });
   pi.on("session_start", async (_event, ctx) => {
     manager.reconstruct(ctx);
-    navigation.attach(ctx);
-    requestJobs();
   });
   pi.on("agent_before_settle", async (event, ctx) => {
     if (event.outcome !== "completed" || (ctx.mode !== "print" && ctx.mode !== "json") || !manager.hasBackgroundWork()) return;
@@ -1054,7 +845,6 @@ export default function agentsExtension(pi: ExtensionAPI): void {
     };
   });
   pi.on("session_shutdown", async () => {
-    navigation.detach();
     manager.shutdown();
   });
   registerTools(pi, runtime, process.cwd());

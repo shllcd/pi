@@ -19,7 +19,7 @@
     "rules": [
       "./packages/pi/rules",
       "./packages/pi-ipython/rules",
-      "./packages/pi-jobs/rules"
+      "./packages/pi-bash/rules"
     ]
   }
 }

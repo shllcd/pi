@@ -4,9 +4,9 @@ import { stripVTControlCharacters } from "node:util";
 
 import { getShellConfig, SHELL_COMMAND_ENV_VAR, type ShellConfig } from "@earendil-works/pi-coding-agent";
 
-export type JobStatus = "running" | "completed" | "failed" | "cancelled" | "timed_out";
+import type { ProcessStatus } from "./api.ts";
 
-export interface JobOutput {
+export interface ProcessOutput {
   tail: string;
   totalBytes: number;
   keptBytes: number;
@@ -14,10 +14,10 @@ export interface JobOutput {
   tailTruncated: boolean;
 }
 
-export interface JobView {
-  jobId: string;
+export interface ProcessView {
+  processId: string;
   command: string;
-  status: JobStatus;
+  status: ProcessStatus;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
   startedAt: number;
@@ -26,36 +26,35 @@ export interface JobView {
   timeoutSec?: number;
 }
 
-export interface StartJobOptions {
-  jobId: string;
+interface StartProcessOptions {
+  processId: string;
   command: string;
   cwd: string;
   timeoutSec?: number;
+  env: NodeJS.ProcessEnv;
 }
 
-export interface JobManagerOptions {
-  env: NodeJS.ProcessEnv;
+interface ProcessManagerOptions {
   outputLimitBytes: number;
   completionTailBytes: number;
-  onStarted: (job: JobView) => void;
-  onFinished: (job: JobView, output: JobOutput, shouldNotify: boolean) => void;
+  onStarted: (process: ProcessView) => void;
+  onFinished: (process: ProcessView, output: ProcessOutput, shouldNotify: boolean) => void;
 }
 
-export interface JobManager {
-  start(options: StartJobOptions): JobView;
-  cancel(jobId: string): Promise<JobView | undefined>;
-  view(jobId: string): JobView | undefined;
-  views(): JobView[];
-  output(jobId: string, tailBytes: number): JobOutput | undefined;
+interface ProcessManager {
+  start(options: StartProcessOptions): ProcessView;
+  view(processId: string): ProcessView | undefined;
+  views(): ProcessView[];
+  output(processId: string, tailBytes: number): ProcessOutput | undefined;
   abortAll(): Promise<void>;
 }
 
-interface BufferedJob {
-  view: JobView;
+interface BufferedProcess {
+  view: ProcessView;
   child: ChildProcess;
   pid?: number;
   ring: OutputRing;
-  termination?: "cancelled" | "aborted" | "timed_out";
+  termination?: "aborted" | "timed_out";
   suppressNotification: boolean;
   finalized: boolean;
   exited: boolean;
@@ -76,7 +75,11 @@ class OutputRing {
   private droppedBytes = 0;
   private totalBytes = 0;
 
-  constructor(private readonly limitBytes: number) {}
+  private readonly limitBytes: number;
+
+  constructor(limitBytes: number) {
+    this.limitBytes = limitBytes;
+  }
 
   append(text: string): void {
     if (text === "") return;
@@ -109,7 +112,7 @@ class OutputRing {
     }
   }
 
-  snapshot(tailBytes: number): JobOutput {
+  snapshot(tailBytes: number): ProcessOutput {
     const full = this.chunks.map((chunk) => chunk.text).join("");
     const fullBytes = Buffer.byteLength(full, "utf8");
     if (fullBytes <= tailBytes) {
@@ -132,7 +135,7 @@ class OutputRing {
   }
 }
 
-export function sanitizeOutput(raw: string): string {
+function sanitizeOutput(raw: string): string {
   const stripped = stripVTControlCharacters(raw).replace(/\r/g, "");
   let clean = "";
   for (const char of stripped) {
@@ -177,22 +180,22 @@ function exitsIn(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function exitLabel(job: JobView): string {
-  if (job.signal) return `terminated by ${job.signal}`;
-  if (job.exitCode === null) return "no exit code";
-  return `exit code ${job.exitCode}`;
+function exitLabel(process: ProcessView): string {
+  if (process.signal) return `terminated by ${process.signal}`;
+  if (process.exitCode === null) return "no exit code";
+  return `exit code ${process.exitCode}`;
 }
 
-export function formatJobText(job: JobView, output: JobOutput): string {
+export function formatProcessText(process: ProcessView, output: ProcessOutput): string {
   const lines: string[] = [];
-  if (job.status === "running") {
-    lines.push(`Job ${job.jobId} running after ${((Date.now() - job.startedAt) / 1000).toFixed(1)}s`);
+  if (process.status === "running") {
+    lines.push(`Background process ${process.processId} running after ${((Date.now() - process.startedAt) / 1000).toFixed(1)}s`);
   } else {
     lines.push(
-      `Job ${job.jobId} ${job.status === "timed_out" ? "timed out" : job.status} (${exitLabel(job)}) after ${((job.durationMs ?? 0) / 1000).toFixed(1)}s`,
+      `Background process ${process.processId} ${process.status === "timed_out" ? "timed out" : process.status} (${exitLabel(process)}) after ${((process.durationMs ?? 0) / 1000).toFixed(1)}s`,
     );
   }
-  const command = job.command.length > 400 ? `${job.command.slice(0, 400)}...` : job.command;
+  const command = process.command.length > 400 ? `${process.command.slice(0, 400)}...` : process.command;
   lines.push(`Command: ${command}`);
   if (output.totalBytes === 0) {
     lines.push("Output: (no output)");
@@ -208,29 +211,29 @@ export function formatJobText(job: JobView, output: JobOutput): string {
   return lines.join("\n");
 }
 
-export function formatBytes(bytes: number): string {
+function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / 1024 / 1024).toFixed(2)} MiB`;
 }
 
-function updateViewStatus(job: BufferedJob): void {
-  const view = job.view;
-  if (job.termination === "timed_out") {
+function updateViewStatus(process: BufferedProcess): void {
+  const view = process.view;
+  if (process.termination === "timed_out") {
     view.status = "timed_out";
-  } else if (job.termination === "cancelled" || job.termination === "aborted") {
-    view.status = "cancelled";
-  } else if (job.view.exitCode === null && job.view.signal) {
+  } else if (process.termination === "aborted") {
+    view.status = "interrupted";
+  } else if (process.view.exitCode === null && process.view.signal) {
     view.status = "failed";
-  } else if (job.view.exitCode === 0) {
+  } else if (process.view.exitCode === 0) {
     view.status = "completed";
   } else {
     view.status = "failed";
   }
 }
 
-export function createJobManager(options: JobManagerOptions): JobManager {
-  const jobs = new Map<string, BufferedJob>();
+export function createProcessManager(options: ProcessManagerOptions): ProcessManager {
+  const processes = new Map<string, BufferedProcess>();
   let shellConfig: ShellConfig | undefined;
 
   const resolveShell = (): ShellConfig => {
@@ -238,124 +241,125 @@ export function createJobManager(options: JobManagerOptions): JobManager {
     return shellConfig;
   };
 
-  const publishStarted = (job: BufferedJob): void => {
-    options.onStarted({ ...job.view });
+  const publishStarted = (process: BufferedProcess): void => {
+    options.onStarted({ ...process.view });
   };
 
-  const publishFinished = (job: BufferedJob): void => {
-    if (job.finalized) return;
-    job.finalized = true;
-    if (job.timeoutHandle) clearTimeout(job.timeoutHandle);
-    if (job.exitGraceHandle) clearTimeout(job.exitGraceHandle);
-    if (job.killSafetyHandle) clearTimeout(job.killSafetyHandle);
-    updateViewStatus(job);
+  const publishFinished = (process: BufferedProcess): void => {
+    if (process.finalized) return;
+    process.finalized = true;
+    if (process.timeoutHandle) clearTimeout(process.timeoutHandle);
+    if (process.exitGraceHandle) clearTimeout(process.exitGraceHandle);
+    if (process.killSafetyHandle) clearTimeout(process.killSafetyHandle);
+    updateViewStatus(process);
     const endedAt = Date.now();
-    job.view.endedAt = endedAt;
-    job.view.durationMs = Math.max(0, endedAt - job.view.startedAt);
-    if (job.pid && job.exited) stopAndKillGroup(job.pid);
-    const output = job.ring.snapshot(options.completionTailBytes);
+    process.view.endedAt = endedAt;
+    process.view.durationMs = Math.max(0, endedAt - process.view.startedAt);
+    if (process.pid && process.exited) stopAndKillGroup(process.pid);
+    const output = process.ring.snapshot(options.completionTailBytes);
     const shouldNotify =
-      !job.suppressNotification && (job.view.status === "completed" || job.view.status === "failed" || job.view.status === "timed_out");
-    job.resolveFinish();
-    options.onFinished({ ...job.view }, output, shouldNotify);
+      !process.suppressNotification &&
+      (process.view.status === "completed" || process.view.status === "failed" || process.view.status === "timed_out");
+    process.resolveFinish();
+    options.onFinished({ ...process.view }, output, shouldNotify);
   };
 
-  const flushDecoders = (job: BufferedJob): void => {
-    if (job.decodersFlushed) return;
-    job.decodersFlushed = true;
-    const out = sanitizeOutput(job.stdoutDecoder.end());
-    const err = sanitizeOutput(job.stderrDecoder.end());
-    if (out !== "") job.ring.append(out);
-    if (err !== "") job.ring.append(err);
+  const flushDecoders = (process: BufferedProcess): void => {
+    if (process.decodersFlushed) return;
+    process.decodersFlushed = true;
+    const out = sanitizeOutput(process.stdoutDecoder.end());
+    const err = sanitizeOutput(process.stderrDecoder.end());
+    if (out !== "") process.ring.append(out);
+    if (err !== "") process.ring.append(err);
   };
 
-  const attach = (job: BufferedJob): void => {
-    const child = job.child;
+  const attach = (process: BufferedProcess): void => {
+    const child = process.child;
 
     const handleText = (text: string): void => {
-      if (text === "" || job.finalized) return;
-      job.ring.append(text);
+      if (text === "" || process.finalized) return;
+      process.ring.append(text);
     };
 
     child.stdout?.on("data", (chunk: Buffer) => {
-      handleText(sanitizeOutput(job.stdoutDecoder.write(chunk)));
+      handleText(sanitizeOutput(process.stdoutDecoder.write(chunk)));
     });
     child.stderr?.on("data", (chunk: Buffer) => {
-      handleText(sanitizeOutput(job.stderrDecoder.write(chunk)));
+      handleText(sanitizeOutput(process.stderrDecoder.write(chunk)));
     });
 
     child.once("error", () => {
-      if (job.finalized) return;
-      job.view.status = "failed";
-      flushDecoders(job);
-      publishFinished(job);
+      if (process.finalized) return;
+      process.view.status = "failed";
+      flushDecoders(process);
+      publishFinished(process);
     });
 
     child.once("exit", (code, signal) => {
-      if (job.exited) return;
-      job.exited = true;
-      if (code !== null) job.view.exitCode = code;
-      if (signal !== null) job.view.signal = signal;
-      if (job.pid) stopAndKillGroup(job.pid);
-      job.exitGraceHandle = setTimeout(() => {
-        if (job.finalized) return;
+      if (process.exited) return;
+      process.exited = true;
+      if (code !== null) process.view.exitCode = code;
+      if (signal !== null) process.view.signal = signal;
+      if (process.pid) stopAndKillGroup(process.pid);
+      process.exitGraceHandle = setTimeout(() => {
+        if (process.finalized) return;
         child.stdout?.destroy();
         child.stderr?.destroy();
-        flushDecoders(job);
-        publishFinished(job);
+        flushDecoders(process);
+        publishFinished(process);
       }, 150);
     });
 
     child.once("close", (code, signal) => {
-      if (code !== null) job.view.exitCode = code;
-      if (signal !== null) job.view.signal = signal;
-      if (!job.exited) {
-        job.exited = true;
-        if (job.pid) stopAndKillGroup(job.pid);
+      if (code !== null) process.view.exitCode = code;
+      if (signal !== null) process.view.signal = signal;
+      if (!process.exited) {
+        process.exited = true;
+        if (process.pid) stopAndKillGroup(process.pid);
       }
-      flushDecoders(job);
-      publishFinished(job);
+      flushDecoders(process);
+      publishFinished(process);
     });
   };
 
-  const terminate = async (job: BufferedJob, reason: "cancelled" | "timed_out" | "aborted"): Promise<void> => {
-    if (job.finalized) return;
-    if (job.killPromise) {
-      await job.killPromise;
+  const terminate = async (process: BufferedProcess, reason: "timed_out" | "aborted"): Promise<void> => {
+    if (process.finalized) return;
+    if (process.killPromise) {
+      await process.killPromise;
       return;
     }
-    job.termination = reason;
-    if (reason !== "timed_out") job.suppressNotification = true;
-    job.killPromise = (async () => {
-      const pid = job.pid;
-      if (pid && !job.exited) {
+    process.termination = reason;
+    if (reason !== "timed_out") process.suppressNotification = true;
+    process.killPromise = (async () => {
+      const pid = process.pid;
+      if (pid && !process.exited) {
         terminateGroup(pid);
-        await Promise.race([job.finishPromise, exitsIn(350)]);
-        if (!job.exited) stopAndKillGroup(pid);
-        await Promise.race([job.finishPromise, exitsIn(500)]);
+        await Promise.race([process.finishPromise, exitsIn(350)]);
+        if (!process.exited) stopAndKillGroup(pid);
+        await Promise.race([process.finishPromise, exitsIn(500)]);
       } else if (pid) {
         stopAndKillGroup(pid);
       }
-      if (!job.finalized) {
-        job.killSafetyHandle = setTimeout(() => {
-          if (job.finalized) return;
-          job.child.stdout?.destroy();
-          job.child.stderr?.destroy();
-          flushDecoders(job);
-          publishFinished(job);
+      if (!process.finalized) {
+        process.killSafetyHandle = setTimeout(() => {
+          if (process.finalized) return;
+          process.child.stdout?.destroy();
+          process.child.stderr?.destroy();
+          flushDecoders(process);
+          publishFinished(process);
         }, 700);
-        await job.finishPromise;
+        await process.finishPromise;
       }
     })();
-    await job.killPromise;
+    await process.killPromise;
   };
 
   return {
-    start(startOptions: StartJobOptions): JobView {
+    start(startOptions: StartProcessOptions): ProcessView {
       const config = resolveShell();
       const transport = config.commandTransport ?? "argv";
       const args = transport === "argv" ? [...config.args, startOptions.command] : [...config.args];
-      const env = transport === "env" ? { ...options.env, [SHELL_COMMAND_ENV_VAR]: startOptions.command } : options.env;
+      const env = transport === "env" ? { ...startOptions.env, [SHELL_COMMAND_ENV_VAR]: startOptions.command } : startOptions.env;
       const child = spawn(config.shell, args, {
         cwd: startOptions.cwd,
         env,
@@ -372,8 +376,8 @@ export function createJobManager(options: JobManagerOptions): JobManager {
         resolveFinish = resolve;
       });
       const startedAt = Date.now();
-      const view: JobView = {
-        jobId: startOptions.jobId,
+      const view: ProcessView = {
+        processId: startOptions.processId,
         command: startOptions.command,
         status: "running",
         exitCode: null,
@@ -381,7 +385,7 @@ export function createJobManager(options: JobManagerOptions): JobManager {
         startedAt,
         timeoutSec: startOptions.timeoutSec,
       };
-      const job: BufferedJob = {
+      const buffered: BufferedProcess = {
         view,
         child,
         pid: child.pid,
@@ -395,45 +399,35 @@ export function createJobManager(options: JobManagerOptions): JobManager {
         stdoutDecoder: new StringDecoder(),
         stderrDecoder: new StringDecoder(),
       };
-      jobs.set(startOptions.jobId, job);
-      attach(job);
+      processes.set(startOptions.processId, buffered);
+      attach(buffered);
       if (startOptions.timeoutSec !== undefined) {
-        job.timeoutHandle = setTimeout(() => {
-          if (job.finalized) return;
-          void terminate(job, "timed_out");
+        buffered.timeoutHandle = setTimeout(() => {
+          if (buffered.finalized) return;
+          void terminate(buffered, "timed_out");
         }, startOptions.timeoutSec * 1000);
       }
-      publishStarted(job);
+      publishStarted(buffered);
       return { ...view };
     },
 
-    async cancel(jobId: string): Promise<JobView | undefined> {
-      const job = jobs.get(jobId);
-      if (!job) return undefined;
-      if (!job.finalized) {
-        job.suppressNotification = true;
-        await terminate(job, "cancelled");
-      }
-      return { ...job.view };
+    view(processId: string): ProcessView | undefined {
+      const process = processes.get(processId);
+      return process ? { ...process.view } : undefined;
     },
 
-    view(jobId: string): JobView | undefined {
-      const job = jobs.get(jobId);
-      return job ? { ...job.view } : undefined;
+    views(): ProcessView[] {
+      return [...processes.values()].map((process) => ({ ...process.view }));
     },
 
-    views(): JobView[] {
-      return [...jobs.values()].map((job) => ({ ...job.view }));
-    },
-
-    output(jobId: string, tailBytes: number): JobOutput | undefined {
-      const job = jobs.get(jobId);
-      return job ? job.ring.snapshot(tailBytes) : undefined;
+    output(processId: string, tailBytes: number): ProcessOutput | undefined {
+      const process = processes.get(processId);
+      return process ? process.ring.snapshot(tailBytes) : undefined;
     },
 
     async abortAll(): Promise<void> {
-      const running = [...jobs.values()].filter((job) => !job.finalized);
-      await Promise.all(running.map((job) => terminate(job, "aborted")));
+      const running = [...processes.values()].filter((process) => !process.finalized);
+      await Promise.all(running.map((process) => terminate(process, "aborted")));
     },
   };
 }

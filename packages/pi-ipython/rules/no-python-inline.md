@@ -6,4 +6,4 @@ match:
 mode: block
 ---
 
-Never run Python inline in a bash call with `python3 -c`, a heredoc (`python3 - <<'PY'`), or stdin (`python3 -`). Use the `ipython` tool for every Python script, data analysis, and data transformation; variables, imports, and functions persist across calls. Saved `.py` scripts may run only as background jobs through the job tool.
+Never run Python inline in a bash call with `python3 -c`, a heredoc (`python3 - <<'PY'`), or stdin (`python3 -`). Use the `ipython` tool for every Python script, data analysis, and data transformation; variables, imports, and functions persist across calls. Saved `.py` scripts may run only as background processes through the bash tool (`background: true`).

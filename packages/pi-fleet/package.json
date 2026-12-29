@@ -1,28 +1,30 @@
 {
-  "name": "@shllcd/pi-jobs",
+  "name": "@shllcd/pi-fleet",
   "version": "0.1.0",
-  "description": "Background shell jobs for Pi",
+  "description": "Shared fleet navigation UI for Pi agents and background processes",
   "keywords": [
     "pi-package"
   ],
   "license": "MIT",
   "type": "module",
+  "exports": {
+    ".": "./src/extension.ts"
+  },
   "publishConfig": {
     "access": "public"
+  },
+  "dependencies": {
+    "@shllcd/pi-agents": "workspace:*",
+    "@shllcd/pi-bash": "workspace:*"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
-    "@shllcd/pi-rules": "workspace:*",
-    "typebox": "*"
+    "@earendil-works/pi-tui": "*"
   },
   "pi": {
     "extensions": [
       "./src/extension.ts"
-    ],
-    "rules": [
-      "./rules"
     ]
   }
 }

@@ -216,7 +216,7 @@ export function buildChildSystemPrompt(definition: AgentDefinition, worktreePath
   return lines.join("\n\n");
 }
 
-export function buildForkPrompt(prompt: string): string {
+function buildForkPrompt(prompt: string): string {
   return `${FORK_PREAMBLE}\n\nYour directive: ${prompt}`;
 }
 

@@ -1,308 +1,345 @@
-import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import {
-  closeSync,
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  readSync,
-  readdirSync,
-  statSync,
-  unlinkSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext, SessionBoundaryDraft } from "@earendil-works/pi-coding-agent";
 
-import { type ExtensionAPI, getShellConfig, SettingsManager, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { parseProcessStatus, publishProcesses, serveProcesses, type ProcessLog, type ProcessStatus, type ProcessSummary } from "./api.ts";
+import { createProcessManager, formatProcessText, type ProcessOutput, type ProcessView } from "./background.ts";
+import { createBashTool, gitFallbackEnv, readBashSettings } from "./bash.ts";
+import { createNushellOperations, createNuToolDefinition, setupNushell } from "./nu.ts";
 
-const DEFAULT_TIMEOUT_MS = 300_000;
-const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
-const MAX_OUTPUT_CHARS = 12_000;
-const KILL_GRACE_MS = 2_000;
-const MAX_LONG_COMMAND_MS = 30_000;
-const IS_WINDOWS = process.platform === "win32";
+const COMPLETION_TYPE = "process-complete";
+const PROCESS_ENTRY_TYPE = "pi-bash-process";
+const OUTPUT_LIMIT_BYTES = 64 * 1024;
+const COMPLETION_TAIL_BYTES = 512;
+const LOGS_TAIL_BYTES = 64 * 1024;
 
-interface ShellRun {
-  readonly exit_code: number | null;
-  readonly signal: NodeJS.Signals | null;
-  readonly is_timed_out: boolean;
-  readonly is_aborted: boolean;
-  readonly seconds: number;
-  readonly output: string;
-  readonly output_file: string;
+interface ProcessCompletionDetails {
+  processId: string;
+  command: string;
+  status: ProcessStatus;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  durationMs?: number;
+  totalBytes: number;
+  keptBytes: number;
+  droppedBytes: number;
+  tailTruncated: boolean;
 }
 
-interface BashDetails {
-  readonly exitCode: number | null;
-  readonly timedOut: boolean;
-  readonly seconds: number;
-  readonly fullOutputPath: string | undefined;
+interface CompletionMessage {
+  customType: string;
+  content: string;
+  display: boolean;
+  details: ProcessCompletionDetails;
 }
 
-type BashEnv = Record<string, string | undefined>;
-
-const bashSchema = Type.Object({
-  command: Type.String({ description: "Bash command to run" }),
-  timeout: Type.Optional(Type.Number({ description: `Seconds before the command is stopped (default ${DEFAULT_TIMEOUT_MS / 1000})` })),
-});
-
-function collapseCarriageReturns(text: string): string {
-  if (!text.includes("\r")) return text;
-  return text
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .map((line) => {
-      const parts = line.split("\r");
-      for (let index = parts.length - 1; index >= 0; index -= 1) {
-        if (parts[index] !== "") return parts[index];
-      }
-      return "";
-    })
-    .join("\n");
+interface RestoredProcess {
+  processId: string;
+  command: string;
+  status: ProcessStatus;
+  exitCode: number | null;
+  startedAt?: number;
+  finishedAt?: number;
+  durationMs?: number;
 }
 
-function countLines(text: string): number {
-  if (text === "") return 0;
-  return text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
-}
-
-function truncateMiddle(text: string, limit: number, full_path?: string): string {
-  if (text.length <= limit) return text;
-  const head_budget = Math.floor(limit / 3);
-  const tail_budget = limit - head_budget;
-  let head_end = text.lastIndexOf("\n", head_budget);
-  if (head_end < head_budget / 2) head_end = head_budget;
-  else head_end += 1;
-  let tail_start = text.indexOf("\n", text.length - tail_budget);
-  if (tail_start === -1 || tail_start - (text.length - tail_budget) > tail_budget / 2) tail_start = text.length - tail_budget;
-  else tail_start += 1;
-  const head = text.slice(0, head_end);
-  const tail = text.slice(tail_start);
-  const first_omitted = countLines(head) + (head.endsWith("\n") || head === "" ? 1 : 0);
-  const total_lines = countLines(text);
-  const last_omitted = total_lines - countLines(tail) + (tail.startsWith("\n") ? 0 : text[tail_start - 1] === "\n" ? 0 : 1);
-  const omitted_chars = tail_start - head_end;
-  const where = full_path
-    ? ` Full output (${total_lines} lines): ${full_path}. Search it with grep -n PATTERN ${full_path}, or print a range with sed -n 'START,ENDp' ${full_path}.`
-    : "";
-  const marker = `${head.endsWith("\n") ? "" : "\n"}[... ${omitted_chars} chars omitted (lines ${first_omitted}-${Math.max(first_omitted, last_omitted)} of ${total_lines}).${where} ...]\n`;
-  return head + marker + tail;
-}
-
-function groupMembers(pgid: number): number[] {
-  if (existsSync("/proc/self/stat")) {
-    const pids: number[] = [];
-    for (const entry of readdirSync("/proc")) {
-      if (!/^\d+$/.test(entry)) continue;
-      try {
-        const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-        if (Number(fields[2]) === pgid) pids.push(Number(entry));
-      } catch {}
-    }
-    return pids;
-  }
-  const ps = spawnSync("ps", ["-A", "-o", "pid=,pgid="], { encoding: "utf8" });
-  return (ps.stdout || "")
-    .split("\n")
-    .map((line) => line.trim().split(/\s+/).map(Number))
-    .filter(([pid, group]) => group === pgid && pid > 0)
-    .map(([pid]) => pid);
-}
-
-function isBackgroundJob(pid: number): boolean {
-  try {
-    const status = readFileSync(`/proc/${pid}/status`, "utf8");
-    const mask = /SigIgn:\s*([0-9a-f]+)/.exec(status)?.[1];
-    return mask !== undefined && (BigInt(`0x${mask}`) & (1n << 1n)) !== 0n;
-  } catch {
-    return false;
-  }
-}
-
-function sendSignal(pid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(pid, signal);
-  } catch {}
-}
-
-async function stopForeground(pgid: number, has_exited: () => boolean): Promise<void> {
-  sendSignal(-pgid, "SIGINT");
-  const deadline = Date.now() + KILL_GRACE_MS;
-  while (!has_exited() && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  if (has_exited()) return;
-  for (const pid of groupMembers(pgid)) if (!isBackgroundJob(pid)) sendSignal(pid, "SIGKILL");
-  sendSignal(pgid, "SIGKILL");
-}
-
-function killTree(pid: number): void {
-  spawn(join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe"), ["/F", "/T", "/PID", String(pid)], {
-    stdio: "ignore",
-    windowsHide: true,
-  }).once("error", () => {});
-}
-
-function formatSeconds(seconds: number): string {
-  return seconds < 60 ? `${seconds.toFixed(1)}s` : `${Math.floor(seconds / 60)}m${String(Math.round(seconds % 60)).padStart(2, "0")}s`;
-}
-
-function gitFallbackEnv(cwd: string, base_env: BashEnv): BashEnv {
-  const has = (key: string) => spawnSync("git", ["config", "--get", key], { cwd, encoding: "utf8", timeout: 3_000 }).stdout?.trim();
-  if (has("user.email") && has("user.name")) return {};
-  if (spawnSync("git", ["--version"], { timeout: 3_000 }).status !== 0) return {};
-  const raw_count = Number(base_env.GIT_CONFIG_COUNT ?? 0);
-  const count = Number.isInteger(raw_count) && raw_count >= 0 ? raw_count : 0;
+function processDetails(view: ProcessView, output: ProcessOutput): ProcessCompletionDetails {
   return {
-    GIT_CONFIG_COUNT: String(count + 2),
-    [`GIT_CONFIG_KEY_${count}`]: "user.name",
-    [`GIT_CONFIG_VALUE_${count}`]: base_env.GIT_AUTHOR_NAME || "pi",
-    [`GIT_CONFIG_KEY_${count + 1}`]: "user.email",
-    [`GIT_CONFIG_VALUE_${count + 1}`]: base_env.GIT_AUTHOR_EMAIL || "pi@localhost",
+    processId: view.processId,
+    command: view.command,
+    status: view.status,
+    exitCode: view.exitCode,
+    signal: view.signal,
+    durationMs: view.durationMs,
+    totalBytes: output.totalBytes,
+    keptBytes: output.keptBytes,
+    droppedBytes: output.droppedBytes,
+    tailTruncated: output.tailTruncated,
   };
 }
 
-function createBashTool(base_env: BashEnv, git_env: BashEnv, output_dir: string): ToolDefinition<typeof bashSchema, BashDetails> {
-  async function runShell(command: string, cwd: string, timeout_ms: number, abort: AbortSignal | undefined): Promise<ShellRun> {
-    mkdirSync(output_dir, { recursive: true });
-    const output_file = join(output_dir, `run-${randomUUID()}.log`);
-    const fd = openSync(output_file, "w");
-    const started_at = Date.now();
-    const shell_config = IS_WINDOWS ? getShellConfig(SettingsManager.create(cwd).getShellPath()) : { shell: "bash", args: ["-c"] };
-    const via_stdin = shell_config.commandTransport === "stdin";
-    const via_env = shell_config.commandTransport === "env";
-    const spawn_args = via_stdin || via_env ? shell_config.args : [...shell_config.args, command];
-    const env: BashEnv = { ...base_env, ...git_env };
-    if (via_env) env.PI_BASH_COMMAND = command;
-    const child = spawn(shell_config.shell, spawn_args, {
-      cwd,
-      detached: !IS_WINDOWS,
-      windowsHide: true,
-      stdio: [via_stdin ? "pipe" : "ignore", fd, fd],
-      env,
-    });
-    closeSync(fd);
-    if (via_stdin) child.stdin?.on("error", () => {}).end(command);
-    let has_exited = false;
-    let is_timed_out = false;
-    let is_aborted = false;
-    const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("exit", (code, signal) => {
-        has_exited = true;
-        resolve({ code, signal });
-      });
-    });
-    const pgid = child.pid as number;
-    const timer = setTimeout(() => {
-      is_timed_out = true;
-      if (IS_WINDOWS) killTree(pgid);
-      else void stopForeground(pgid, () => has_exited);
-    }, timeout_ms);
-    const onAbort = () => {
-      is_aborted = true;
-      if (IS_WINDOWS) killTree(pgid);
-      else sendSignal(-pgid, "SIGKILL");
-    };
-    abort?.addEventListener("abort", onAbort, { once: true });
-    try {
-      const { code, signal } = await done;
-      const size = statSync(output_file).size;
-      const buffer = Buffer.alloc(size);
-      const read_fd = openSync(output_file, "r");
-      try {
-        let offset = 0;
-        while (offset < size) {
-          const bytes_read = readSync(read_fd, buffer, offset, size - offset, offset);
-          if (bytes_read <= 0) break;
-          offset += bytes_read;
-        }
-      } finally {
-        closeSync(read_fd);
-      }
-      return {
-        exit_code: code,
-        signal,
-        is_timed_out,
-        is_aborted,
-        seconds: (Date.now() - started_at) / 1000,
-        output: buffer.toString("utf8"),
-        output_file,
-      };
-    } finally {
-      clearTimeout(timer);
-      abort?.removeEventListener("abort", onAbort);
-    }
-  }
-
+function completionMessage(view: ProcessView, output: ProcessOutput): CompletionMessage {
   return {
-    name: "bash",
-    label: "bash",
-    description: `Run a bash command in a fresh shell in the working directory and return its combined stdout and stderr. Stopped after ${DEFAULT_TIMEOUT_MS / 1000}s unless timeout is set; background jobs (cmd > log 2>&1 &) keep running. Output over ${MAX_OUTPUT_CHARS} chars keeps the start and end, and the full output is saved to a file.`,
-    promptSnippet: "Run bash commands",
-    parameters: bashSchema,
-    async execute(_tool_call_id, params, abort, _on_update, ctx) {
-      const requested_timeout = params.timeout;
-      if (requested_timeout !== undefined && (!Number.isFinite(requested_timeout) || requested_timeout <= 0)) {
-        throw new Error(
-          `Invalid timeout ${requested_timeout}: give a positive number of seconds (default ${DEFAULT_TIMEOUT_MS / 1000}, max ${MAX_TIMEOUT_MS / 1000}).`,
-        );
-      }
-      const timeout_ms = Math.min((requested_timeout ?? DEFAULT_TIMEOUT_MS / 1000) * 1000, MAX_TIMEOUT_MS);
-      const cwd = ctx.cwd || process.cwd();
-      if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
-      const run = await runShell(params.command, cwd, timeout_ms, abort);
-      let full_path: string | undefined;
-      let output = collapseCarriageReturns(run.output);
-      if (output.length > MAX_OUTPUT_CHARS) {
-        full_path = run.output_file.replace(/\.log$/, ".full.log");
-        copyFileSync(run.output_file, full_path);
-      }
-      try {
-        unlinkSync(run.output_file);
-      } catch {}
-      output = truncateMiddle(output, MAX_OUTPUT_CHARS, full_path);
-      const notes: string[] = [];
-      if (run.is_aborted) notes.push("[command aborted]");
-      else if (run.is_timed_out) {
-        notes.push(
-          `[timed out after ${formatSeconds(timeout_ms / 1000)}: the command was stopped; ${IS_WINDOWS ? "so were background jobs it started" : "background jobs it started are still running"}. If it needs longer, run it again with a larger timeout (seconds), or in the background (nohup CMD > /tmp/NAME.log 2>&1 &) and check the log.]`,
-        );
-      } else if (run.exit_code !== 0) {
-        notes.push(run.exit_code === null ? `[killed by ${run.signal}]` : `[exit code ${run.exit_code}]`);
-      }
-      if (!run.is_timed_out && run.seconds * 1000 >= MAX_LONG_COMMAND_MS) notes.push(`[took ${formatSeconds(run.seconds)}]`);
-      const body = output.trim() === "" ? "(no output)" : output.replace(/\n+$/, "");
-      const text = notes.length > 0 ? `${body}\n${notes.join(" ")}` : body;
-      return {
-        content: [{ type: "text", text }],
-        details: { exitCode: run.exit_code, timedOut: run.is_timed_out, seconds: run.seconds, fullOutputPath: full_path },
-        isError: run.is_aborted || run.is_timed_out || run.exit_code !== 0,
-      };
-    },
+    customType: COMPLETION_TYPE,
+    content: formatProcessText(view, output),
+    display: false,
+    details: processDetails(view, output),
   };
+}
+
+function processNumber(processId: string): number {
+  const match = /^process-(\d+)$/.exec(processId);
+  return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
 }
 
 const HARNESS_GUIDELINES = `<harness_guidelines>
 - No one will answer questions: work until the task is fully done and verify the result.
-- Run tests and builds in the foreground with a larger timeout if needed. If a background job tool is available, use it for long-running commands whose output you need during the session; jobs it owns may be stopped when Pi exits. Servers, daemons, or workers that must survive Pi exiting must be started detached from bash (nohup CMD > LOG 2>&1 &, save the pid) and verified alive.
+- Run tests and builds in the foreground with a larger timeout if needed. Use bash with background: true when a command may exceed the timeout or when other independent work can run while it executes; background processes it starts may be stopped when Pi exits. Servers, daemons, or workers that must survive Pi exiting must be started detached from bash (nohup CMD > LOG 2>&1 &, save the pid) and verified alive.
 - Use read rather than cat or sed. When calls do not depend on each other, make them together in one response.
 - Prefer the facts the task and its files give you over your own assumptions.
 - Before finishing, reread the task and check that every requirement it states (names, signatures, files, formats, outputs) is met.
 </harness_guidelines>`;
 
-export default function harnessExtension(pi: ExtensionAPI): void {
-  const base_env: BashEnv = { ...process.env };
+export default function bashExtension(pi: ExtensionAPI): void {
+  const base_env = { ...process.env };
+  const settings = readBashSettings(base_env);
   const git_env = gitFallbackEnv(process.cwd(), base_env);
-  const output_dir = join(tmpdir(), "pi-bash-output");
-  pi.registerTool(createBashTool(base_env, git_env, output_dir));
+  const nushell = setupNushell(base_env, process.cwd());
+
+  const manager = createProcessManager({
+    outputLimitBytes: OUTPUT_LIMIT_BYTES,
+    completionTailBytes: COMPLETION_TAIL_BYTES,
+    onStarted: (view) => {
+      appendProcessEntry({
+        event: "start",
+        processId: view.processId,
+        command: view.command,
+        startedAt: view.startedAt,
+        timeoutSec: view.timeoutSec,
+      });
+      notifyProcessesChanged();
+    },
+    onFinished: (view, output, shouldNotify) => {
+      appendProcessEntry({
+        event: "finish",
+        processId: view.processId,
+        command: view.command,
+        status: view.status,
+        exitCode: view.exitCode,
+        signal: view.signal,
+        durationMs: view.durationMs,
+        finishedAt: view.endedAt,
+      });
+      notifyProcessesChanged();
+      if (shouldNotify) deliverCompletion(view, output);
+    },
+  });
+
+  let activeCtx: ExtensionContext | undefined;
+  let shuttingDown = false;
+  let nextProcessNumber = 1;
+  let restored = new Map<string, RestoredProcess>();
+  const pendingCompletions: CompletionMessage[] = [];
+  let hasNotifiedNushell = false;
+
+  function appendProcessEntry(data: Record<string, unknown>): void {
+    if (shuttingDown) return;
+    pi.appendEntry(PROCESS_ENTRY_TYPE, data);
+  }
+
+  function processSummaries(): ProcessSummary[] {
+    const live = manager.views();
+    const liveIds = new Set(live.map((view) => view.processId));
+    const processes: ProcessSummary[] = live.map((view) => ({
+      processId: view.processId,
+      command: view.command,
+      status: view.status,
+      startedAt: view.startedAt,
+      ...(view.endedAt === undefined ? {} : { finishedAt: view.endedAt }),
+      ...(view.durationMs === undefined ? {} : { durationMs: view.durationMs }),
+    }));
+    for (const record of restored.values()) {
+      if (liveIds.has(record.processId)) continue;
+      processes.push({
+        processId: record.processId,
+        command: record.command,
+        status: record.status,
+        ...(record.startedAt === undefined ? {} : { startedAt: record.startedAt }),
+        ...(record.finishedAt === undefined ? {} : { finishedAt: record.finishedAt }),
+        ...(record.durationMs === undefined ? {} : { durationMs: record.durationMs }),
+      });
+    }
+    return processes.sort((left, right) => processNumber(left.processId) - processNumber(right.processId));
+  }
+
+  function processOutputText(processId: string, status: ProcessStatus): string {
+    const output = manager.output(processId, LOGS_TAIL_BYTES);
+    if (output !== undefined && output.totalBytes > 0) {
+      return `${output.tailTruncated ? "(earlier output omitted)\n" : ""}${output.tail}`;
+    }
+    return status === "running" ? "(no output yet)" : "(no output)";
+  }
+
+  function processLog(processId: string): ProcessLog | undefined {
+    const live = manager.view(processId);
+    if (live) return { command: live.command, status: live.status, output: processOutputText(processId, live.status) };
+    const record = restored.get(processId);
+    if (!record) return undefined;
+    return { command: record.command, status: record.status, output: "Output was not retained across sessions." };
+  }
+
+  function notifyProcessesChanged(): void {
+    if (shuttingDown) return;
+    publishProcesses(pi, processSummaries());
+  }
+
+  serveProcesses(pi, { list: processSummaries, log: processLog });
+
+  function reconstruct(ctx: ExtensionContext): void {
+    const records = new Map<string, RestoredProcess>();
+    const liveIds = new Set(manager.views().map((view) => view.processId));
+    let maxProcessNumber = 0;
+    for (const entry of ctx.sessionManager.getBranch()) {
+      if (entry.type !== "custom" || entry.customType !== PROCESS_ENTRY_TYPE) {
+        continue;
+      }
+      const data = entry.data as
+        | {
+            event?: string;
+            processId?: string;
+            command?: string;
+            status?: unknown;
+            exitCode?: number | null;
+            startedAt?: number;
+            finishedAt?: number;
+            durationMs?: number;
+          }
+        | undefined;
+      if (!data || typeof data.processId !== "string") continue;
+      const idMatch = /^process-(\d+)$/.exec(data.processId);
+      if (idMatch) maxProcessNumber = Math.max(maxProcessNumber, Number(idMatch[1]));
+      const processId = data.processId;
+      if (data.event === "start") {
+        records.set(processId, {
+          processId,
+          command: data.command ?? "",
+          status: "running",
+          exitCode: null,
+          ...(data.startedAt === undefined ? {} : { startedAt: data.startedAt }),
+        });
+        continue;
+      }
+      const status = parseProcessStatus(data.status);
+      if (data.event === "finish" && status !== undefined) {
+        const existing = records.get(processId);
+        if (existing) {
+          existing.status = status;
+          existing.exitCode = data.exitCode ?? null;
+          existing.finishedAt = data.finishedAt;
+          if (data.durationMs !== undefined) existing.durationMs = data.durationMs;
+        } else if (!liveIds.has(processId)) {
+          records.set(processId, {
+            processId,
+            command: data.command ?? "",
+            status,
+            exitCode: data.exitCode ?? null,
+            ...(data.finishedAt === undefined || data.durationMs === undefined ? {} : { startedAt: data.finishedAt - data.durationMs }),
+            ...(data.finishedAt === undefined ? {} : { finishedAt: data.finishedAt }),
+            ...(data.durationMs === undefined ? {} : { durationMs: data.durationMs }),
+          });
+        }
+      }
+    }
+    for (const record of records.values()) {
+      if (record.status === "running") record.status = "interrupted";
+    }
+    restored = records;
+    nextProcessNumber = Math.max(nextProcessNumber, maxProcessNumber + 1);
+  }
+
+  function deliverCompletion(view: ProcessView, output: ProcessOutput): void {
+    if (shuttingDown) return;
+    const message = completionMessage(view, output);
+    if (activeCtx && activeCtx.isIdle()) {
+      pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
+      return;
+    }
+    if (!activeCtx) return;
+    pendingCompletions.push(message);
+  }
+
+  function flushPendingEntries(entries: SessionBoundaryDraft[]): { entries: SessionBoundaryDraft[]; continue: true } {
+    const drained = pendingCompletions.splice(0);
+    const drafts = drained.map((message) => ({
+      type: "custom_message" as const,
+      customType: message.customType,
+      content: message.content,
+      display: message.display,
+      details: message.details,
+    }));
+    return { entries: [...entries, ...drafts], continue: true };
+  }
+
+  function startBackgroundProcess(command: string, cwd: string, timeoutSec: number | undefined, env: NodeJS.ProcessEnv): ProcessView {
+    const processId = `process-${nextProcessNumber++}`;
+    return manager.start({
+      processId,
+      command,
+      cwd,
+      env,
+      ...(timeoutSec === undefined ? {} : { timeoutSec }),
+    });
+  }
+
+  pi.registerTool(
+    createBashTool({
+      settings,
+      baseEnv: base_env,
+      gitEnv: git_env,
+      shellCheckers: nushell.checkers,
+      startBackgroundProcess,
+    }),
+  );
+
+  if (nushell.path !== undefined) {
+    const operations = createNushellOperations(nushell.path, nushell.checkers);
+    pi.registerTool(createNuToolDefinition(process.cwd(), operations, nushell.checkers.has("nu")));
+    pi.on("user_bash", () => ({ operations }));
+  }
+
   pi.on("before_agent_start", (event) => ({
     systemPrompt: event.systemPrompt.includes("<harness_guidelines>")
       ? event.systemPrompt
       : `${event.systemPrompt}\n\n${HARNESS_GUIDELINES}`,
   }));
+
+  pi.on("session_start", async (_event, ctx) => {
+    activeCtx = ctx;
+    shuttingDown = false;
+    reconstruct(ctx);
+    notifyProcessesChanged();
+    if (!hasNotifiedNushell) {
+      hasNotifiedNushell = true;
+      ctx.ui.notify(nushell.notice, nushell.checkers.has("nu") ? "info" : "warning");
+    }
+  });
+
+  pi.on("session_tree", async (_event, ctx) => {
+    activeCtx = ctx;
+    reconstruct(ctx);
+    notifyProcessesChanged();
+  });
+
+  pi.on("session_shutdown", async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    pendingCompletions.length = 0;
+    await manager.abortAll();
+    activeCtx = undefined;
+  });
+
+  pi.on("turn_end", async (event, ctx) => {
+    if (pendingCompletions.length === 0) return;
+    if (ctx.signal?.aborted || event.outcome !== "completed") return;
+    return flushPendingEntries(event.entries);
+  });
+
+  pi.on("agent_before_settle", async (event, ctx) => {
+    if (pendingCompletions.length === 0) return;
+    if (ctx.signal?.aborted) return;
+    return flushPendingEntries(event.entries);
+  });
+
+  pi.on("agent_settled", async (event, ctx) => {
+    activeCtx = ctx;
+    if (event.aborted) {
+      pendingCompletions.length = 0;
+      await manager.abortAll();
+      return;
+    }
+    if (pendingCompletions.length > 0) {
+      const drained = pendingCompletions.splice(0);
+      for (const message of drained) {
+        pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
+      }
+    }
+  });
 }

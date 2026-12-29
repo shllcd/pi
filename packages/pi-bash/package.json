@@ -7,6 +7,10 @@
   ],
   "license": "MIT",
   "type": "module",
+  "exports": {
+    ".": "./src/extension.ts",
+    "./api": "./src/api.ts"
+  },
   "publishConfig": {
     "access": "public"
   },
@@ -15,6 +19,9 @@
     "typebox": "*"
   },
   "pi": {
+    "rules": [
+      "./rules"
+    ],
     "extensions": [
       "./src/extension.ts"
     ]
