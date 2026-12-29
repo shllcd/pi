@@ -15,6 +15,8 @@ const LOGS_TAIL_BYTES = 64 * 1024;
 const COMMAND_PREVIEW = 160;
 const RESULT_PREVIEW_LINES = 10;
 const CALL_ARGS_PREVIEW_CHARS = 100;
+const NO_POLL =
+  "Never poll a running job: after action=start, end your turn and answer only on its completion message, which carries exit status and the output tail.";
 
 interface JobCompletionDetails {
   jobId: string;
@@ -431,7 +433,7 @@ export default function jobsExtension(pi: ExtensionAPI): void {
       );
     },
     promptGuidelines: [
-      "Use job with action=start for any work that must wait or run long (sleep or delay, polling, watch/follow, slow computation), including Python waits, instead of blocking a foreground bash or ipython call. Never call time.sleep/asyncio.sleep or run sleep inside a foreground tool. For Python, write a script file and start it with job action=start (`python3 path/to/script.py`). After starting a job, finish your turn or do other work and wait for the completion message; do not poll or sleep. Jobs are stopped when Pi exits; use detached bash for daemons that must survive the session.",
+      `Use job with action=start for any work that must wait or run long (sleep or delay, polling, watch/follow, slow computation), including Python waits, instead of blocking a foreground bash or ipython call. Never call time.sleep/asyncio.sleep or run sleep inside a foreground tool. For Python, write a script file and start it with job action=start (\`python3 path/to/script.py\`). After starting a job, finish your turn or do other work; ${NO_POLL} Jobs are stopped when Pi exits; use detached bash for daemons that must survive the session.`,
     ],
     parameters: Type.Object({
       action: StringEnum(["start", "list", "logs", "cancel"] as const),
@@ -451,10 +453,11 @@ export default function jobsExtension(pi: ExtensionAPI): void {
         const jobId = `job-${nextJobNumber++}`;
         const view = manager.start({ jobId, command, cwd: ctx.cwd, timeoutSec: params.timeout });
         const timeoutNote = view.timeoutSec !== undefined ? ` with timeout ${view.timeoutSec}s` : "";
-        return toolResult(
-          `Started ${view.jobId}${timeoutNote}: ${compactCommand(view.command)}\nRunning in the background; use job action=list or action=logs to inspect it.`,
-          { jobId: view.jobId, command: view.command, status: view.status },
-        );
+        return toolResult(`Started ${view.jobId}${timeoutNote}: ${compactCommand(view.command)}\nRunning in the background. ${NO_POLL}`, {
+          jobId: view.jobId,
+          command: view.command,
+          status: view.status,
+        });
       }
       if (params.action === "list") {
         const live = manager.views();
@@ -532,6 +535,26 @@ export default function jobsExtension(pi: ExtensionAPI): void {
         output,
       });
     },
+  });
+
+  pi.on("tool_call", async (event) => {
+    if (event.toolName !== TOOL_NAME) return;
+    const input = event.input as { action?: string; job_id?: string };
+    if (input.action === "logs" && input.job_id !== undefined) {
+      const view = manager.view(input.job_id);
+      if (view?.status === "running") {
+        return {
+          block: true,
+          reason: `Job ${view.jobId} is still running (${((Date.now() - view.startedAt) / 1000).toFixed(1)}s). ${NO_POLL}`,
+        };
+      }
+    }
+    if (input.action === "list") {
+      const running = manager.views().filter((view) => view.status === "running");
+      if (running.length > 0) {
+        return { block: true, reason: `Still running: ${running.map((view) => view.jobId).join(", ")}. ${NO_POLL}` };
+      }
+    }
   });
 
   pi.on("session_start", async (_event, ctx) => {
