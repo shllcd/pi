@@ -15,6 +15,7 @@
     "@shllcd/pi-auto-update": "workspace:*",
     "@shllcd/pi-bash": "workspace:*",
     "@shllcd/pi-compaction": "workspace:*",
+    "@shllcd/pi-continue": "workspace:*",
     "@shllcd/pi-goal": "workspace:*",
     "@shllcd/pi-ipython": "workspace:*",
     "@shllcd/pi-jobs": "workspace:*",

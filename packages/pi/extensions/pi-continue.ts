@@ -1,0 +1,1 @@
+export { default } from "@shllcd/pi-continue/src/extension.ts";
