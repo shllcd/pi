@@ -24,7 +24,7 @@ export interface CompactTrace {
   trigger: Trigger;
   source?: CompactionSource;
   model: string;
-  outcome: "cached" | "fallback" | "cancelled";
+  outcome: "cached" | "rollover" | "fallback" | "cancelled";
   reason?: string;
   mismatch?: { captured?: string; rebuilt?: string };
   tokensBefore: number;
@@ -160,6 +160,9 @@ export function describeTrace(record: TraceRecord): string {
       if (record.outcome === "cached" && record.response) {
         const { usage, seconds, summaryChars } = record.response;
         return `${time} ${what}: cached, ${cacheShare(usage)}, ${seconds.toFixed(1)}s, summary ${summaryChars} chars`;
+      }
+      if (record.outcome === "rollover") {
+        return `${time} ${what}: rollover without summary, ${formatTokens(record.tokensBefore)} tokens omitted`;
       }
       const then = record.outcome === "fallback" ? "Pi's compaction" : "cancelled";
       const usage = record.response?.usage;

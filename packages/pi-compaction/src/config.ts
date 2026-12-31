@@ -9,6 +9,7 @@ export interface CompactionConfig {
   minContextTokens: number;
   cacheRetention: "short" | "long";
   compactBeforeExpiry: boolean;
+  rolloverWithoutSummary: boolean;
   unknownCacheLifetimeSeconds: number;
   preflightFailure: "closed" | "open";
 }
@@ -19,6 +20,7 @@ const DEFAULTS: CompactionConfig = {
   minContextTokens: 140_000,
   cacheRetention: "long",
   compactBeforeExpiry: true,
+  rolloverWithoutSummary: false,
   unknownCacheLifetimeSeconds: 900,
   preflightFailure: "closed",
 };
@@ -53,6 +55,7 @@ function parseConfig(raw: unknown, fallback: CompactionConfig): CompactionConfig
     minContextTokens,
     cacheRetention: raw.cacheRetention === "short" || raw.cacheRetention === "long" ? raw.cacheRetention : fallback.cacheRetention,
     compactBeforeExpiry: typeof raw.compactBeforeExpiry === "boolean" ? raw.compactBeforeExpiry : fallback.compactBeforeExpiry,
+    rolloverWithoutSummary: typeof raw.rolloverWithoutSummary === "boolean" ? raw.rolloverWithoutSummary : fallback.rolloverWithoutSummary,
     unknownCacheLifetimeSeconds,
     preflightFailure:
       raw.preflightFailure === "open" || raw.preflightFailure === "closed" ? raw.preflightFailure : fallback.preflightFailure,

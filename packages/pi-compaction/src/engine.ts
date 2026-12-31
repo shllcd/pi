@@ -65,6 +65,8 @@ const WARNING_MS = 30_000;
 const WINDOW_SAFETY_TOKENS = 4096;
 const RETENTION_MARKER = "PI_COMPACTION_RETENTION";
 const PREFIX_MISMATCH = "pi-compaction: request prefix differs from the cached request";
+const ROLLOVER_SUMMARY =
+  "Context rolled over without a model-generated summary. Earlier session messages remain on the session branch and can be searched with the recall tool.";
 export const STATUS_KEY = "pi-compaction";
 export const CARD_TYPE = "pi-compaction";
 
@@ -134,7 +136,7 @@ interface CompactionInvocation {
 
 interface CompactionOutcome {
   status: "completed" | "cancelled";
-  outcome: "cached" | "fallback" | "cancelled";
+  outcome: "cached" | "rollover" | "fallback" | "cancelled";
   compaction?: CompactionResult;
   compactTrace?: CompactTrace & TraceRecord;
 }
@@ -564,6 +566,23 @@ export class CompactionEngine {
       return { status: "completed", outcome: "fallback", compaction, compactTrace: traced };
     };
 
+    if (this.config.rolloverWithoutSummary) {
+      const previous = getLatestCompactionEntry(branchEntries)?.details;
+      const checkpoint = checkpointSummary(ROLLOVER_SUMMARY, preparation.fileOps, previous);
+      record.outcome = "rollover";
+      const traced = traceCompact();
+      return {
+        status: "completed",
+        outcome: "rollover",
+        compactTrace: traced,
+        compaction: {
+          summary: checkpoint.summary,
+          firstKeptEntryId: preparation.firstKeptEntryId,
+          tokensBefore: preparation.tokensBefore,
+          details: { readFiles: checkpoint.readFiles, modifiedFiles: checkpoint.modifiedFiles },
+        },
+      };
+    }
     if (!invocation.allowCached) {
       return fallback(
         trigger === "overflow" ? "the last request overflowed the context window" : "the cached path is disabled for this trigger",
@@ -807,7 +826,7 @@ export class CompactionEngine {
     const resultRecord: ResultTrace = {
       event: "result",
       trigger: decision.trigger,
-      by: decision.record.outcome === "cached" ? "extension" : "pi",
+      by: decision.record.outcome === "cached" || decision.record.outcome === "rollover" ? "extension" : "pi",
       entryId: entry.id,
       tokensBefore: entry.tokensBefore,
       usage: entry.usage ? traceUsage(entry.usage) : undefined,
@@ -1101,7 +1120,7 @@ export class CompactionEngine {
       const resultRecord: ResultTrace = {
         event: "result",
         trigger: "between-tools",
-        by: result.outcome === "cached" ? "extension" : "pi",
+        by: result.outcome === "cached" || result.outcome === "rollover" ? "extension" : "pi",
         tokensBefore: result.compaction.tokensBefore,
         usage: result.compaction.usage ? traceUsage(result.compaction.usage) : undefined,
         summaryChars: result.compaction.summary.length,

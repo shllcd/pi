@@ -81,7 +81,9 @@ export default function compactionExtension(pi: ExtensionAPI): void {
       const line = describeTrace(record);
       const missed =
         record.event === "failed" ||
-        (record.event === "compact" && (record.outcome !== "cached" || record.response?.usage.cacheRead === 0));
+        (record.event === "compact" &&
+          record.outcome !== "rollover" &&
+          (record.outcome !== "cached" || record.response?.usage.cacheRead === 0));
       lines.push(missed ? theme.fg("warning", line) : line);
       const versus = record.event === "compact" ? comparison(record) : undefined;
       if (versus) {
