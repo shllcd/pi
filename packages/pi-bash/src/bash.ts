@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { getShellConfig, SettingsManager, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -407,7 +408,7 @@ export function createBashTool(deps: BashToolDeps): ToolDefinition<ReturnType<ty
       const timeout_ms = Math.min((requested_timeout ?? settings.timeoutSeconds) * 1000, MAX_TIMEOUT_SECONDS * 1000);
       const run = await runShell(params.command, cwd, timeout_ms, abort, env);
       let full_path: string | undefined;
-      let output = collapseCarriageReturns(run.output);
+      let output = stripVTControlCharacters(collapseCarriageReturns(run.output));
       if (output.length > settings.maxOutputChars) {
         full_path = run.output_file.replace(/\.log$/, ".full.log");
         copyFileSync(run.output_file, full_path);
