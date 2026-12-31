@@ -1,11 +1,10 @@
-import { CompactionSummaryMessageComponent, keyHint, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Text, type Container } from "@earendil-works/pi-tui";
+import { CompactionSummaryMessageComponent, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Container } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import { CONTEXT_REQUEST_EVENT, type ContextRequest, type ContextSnapshot } from "./api.ts";
-import { CARD_TYPE, CompactionEngine } from "./engine.ts";
+import { CompactionEngine } from "./engine.ts";
 import { RECALL_DEFAULT_MAX_CHARS, RECALL_MAX_MAX_CHARS, RECALL_MIN_MAX_CHARS, recallHistory } from "./recall.ts";
-import { comparison, describeTrace, traceDetails, type TraceRecord } from "./trace.ts";
 
 const summaryTitleRemoved = Symbol("pi-compaction.summary-title-removed");
 
@@ -69,32 +68,6 @@ export default function compactionExtension(pi: ExtensionAPI): void {
     const request = readContextRequest(value);
     if (!request) return;
     request.reply(engine.snapshot());
-  });
-
-  pi.registerEntryRenderer<{ records: TraceRecord[] }>(CARD_TYPE, (entry, { expanded }, theme) => {
-    const records = entry.data?.records;
-    if (!records?.length) return undefined;
-    const lines = [
-      `${theme.fg("accent", "compaction")}${expanded ? "" : `  ${theme.fg("muted", "(")}${keyHint("app.tools.expand", "for details")}${theme.fg("muted", ")")}`}`,
-    ];
-    for (const record of records) {
-      const line = describeTrace(record);
-      const missed =
-        record.event === "failed" ||
-        (record.event === "compact" &&
-          record.outcome !== "rollover" &&
-          (record.outcome !== "cached" || record.response?.usage.cacheRead === 0));
-      lines.push(missed ? theme.fg("warning", line) : line);
-      const versus = record.event === "compact" ? comparison(record) : undefined;
-      if (versus) {
-        const text = `         ${versus.text}`;
-        lines.push(versus.ratio <= 0.95 ? theme.fg("success", text) : versus.ratio >= 1.05 ? theme.fg("warning", text) : text);
-      }
-      if (expanded && record.event === "compact")
-        lines.push(...traceDetails(record).map((detail) => theme.fg("dim", `         ${detail}`)));
-    }
-    if (expanded) lines.push(theme.fg("dim", `log: ${engine.tracePathLabel()}`));
-    return new Text(lines.join("\n"), 1, 0);
   });
 
   pi.on("session_start", (_event, ctx) => {
