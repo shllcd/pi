@@ -1,8 +1,10 @@
 import { CompactionSummaryMessageComponent, keyHint, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text, type Container } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 
 import { CONTEXT_REQUEST_EVENT, type ContextRequest, type ContextSnapshot } from "./api.ts";
 import { CARD_TYPE, CompactionEngine } from "./engine.ts";
+import { RECALL_DEFAULT_MAX_CHARS, RECALL_MAX_MAX_CHARS, RECALL_MIN_MAX_CHARS, recallHistory } from "./recall.ts";
 import { comparison, describeTrace, traceDetails, type TraceRecord } from "./trace.ts";
 
 const summaryTitleRemoved = Symbol("pi-compaction.summary-title-removed");
@@ -34,6 +36,35 @@ function readContextRequest(value: unknown): ContextRequest | undefined {
 export default function compactionExtension(pi: ExtensionAPI): void {
   removeCompactionSummaryTitle();
   const engine = new CompactionEngine(pi);
+  pi.registerTool({
+    name: "recall",
+    label: "Recall History",
+    description:
+      "Search omitted earlier session history for exact text or identifiers lost from active context after compaction. Read-only; returns bounded snippets with entry ids.",
+    promptSnippet: "Search omitted earlier session history for facts lost to compaction",
+    parameters: Type.Object({
+      query: Type.String({ minLength: 1, description: "Exact text or identifier to find in omitted session messages." }),
+      max_chars: Type.Optional(
+        Type.Integer({
+          minimum: RECALL_MIN_MAX_CHARS,
+          maximum: RECALL_MAX_MAX_CHARS,
+          description: `Maximum characters returned (default ${RECALL_DEFAULT_MAX_CHARS}).`,
+        }),
+      ),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const result = recallHistory(ctx.sessionManager.getBranch(), params.query, params.max_chars);
+      return {
+        content: [{ type: "text" as const, text: result.text }],
+        details: {
+          returnedMatches: result.returnedMatches,
+          searchedEntries: result.searchedEntries,
+          omittedEntries: result.omittedEntries,
+        },
+        isError: result.isError,
+      };
+    },
+  });
   pi.events.on(CONTEXT_REQUEST_EVENT, (value) => {
     const request = readContextRequest(value);
     if (!request) return;
