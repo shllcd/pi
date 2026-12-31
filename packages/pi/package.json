@@ -20,6 +20,7 @@
     "@shllcd/pi-goal": "workspace:*",
     "@shllcd/pi-ipython": "workspace:*",
     "@shllcd/pi-profile": "workspace:*",
+    "@shllcd/pi-results": "workspace:*",
     "@shllcd/pi-retry": "workspace:*",
     "@shllcd/pi-rules": "workspace:*",
     "@shllcd/pi-status": "workspace:*",

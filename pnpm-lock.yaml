@@ -64,6 +64,9 @@ importers:
       '@shllcd/pi-profile':
         specifier: workspace:*
         version: link:../pi-profile
+      '@shllcd/pi-results':
+        specifier: workspace:*
+        version: link:../pi-results
       '@shllcd/pi-retry':
         specifier: workspace:*
         version: link:../pi-retry
@@ -181,6 +184,12 @@ importers:
       '@earendil-works/pi-tui':
         specifier: '*'
         version: 1.12.0
+
+  packages/pi-results:
+    dependencies:
+      '@earendil-works/pi-coding-agent':
+        specifier: '*'
+        version: 1.12.0(@smithy/signature-v4@5.7.6)(google-auth-library@10.9.1(supports-color@10.2.2))(supports-color@10.2.2)(ws@8.23.4)
 
   packages/pi-retry:
     dependencies:

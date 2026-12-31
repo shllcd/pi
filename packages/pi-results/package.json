@@ -1,0 +1,21 @@
+{
+  "name": "@shllcd/pi-results",
+  "version": "0.1.0",
+  "description": "Budget oversized tool results before they enter Pi context",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  }
+}
