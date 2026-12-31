@@ -1,0 +1,27 @@
+{
+  "name": "@shllcd/pi-web",
+  "version": "0.1.0",
+  "description": "Pure JavaScript web fetch, crawl, and keyless search tools for Pi",
+  "keywords": [
+    "pi-package"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "htmlparser2": "catalog:",
+    "unpdf": "catalog:"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./src/extension.ts"
+    ]
+  }
+}
