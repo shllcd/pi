@@ -420,8 +420,9 @@ export function createBashTool(deps: BashToolDeps): ToolDefinition<ReturnType<ty
       const notes: string[] = [];
       if (run.is_aborted) notes.push("[command aborted]");
       else if (run.is_timed_out) {
+        const retry_timeout_seconds = Math.min(MAX_TIMEOUT_SECONDS, Math.ceil(timeout_ms / 1000) * 2);
         notes.push(
-          `[timed out after ${formatSeconds(timeout_ms / 1000)}: the command was stopped; ${IS_WINDOWS ? "so were background processes it started" : "background processes it started may have stopped too"}. If it needs longer, run it again with a larger timeout (seconds), or in the background (background: true).]`,
+          `[timed out after ${formatSeconds(timeout_ms / 1000)}: the command was stopped; ${IS_WINDOWS ? "so were background processes it started" : "background processes it started may have stopped too"}. Retry with timeout: ${retry_timeout_seconds} (seconds), or run it in the background (background: true).]`,
         );
       } else if (run.exit_code !== 0) {
         notes.push(run.exit_code === null ? `[killed by ${run.signal}]` : `[exit code ${run.exit_code}]`);
