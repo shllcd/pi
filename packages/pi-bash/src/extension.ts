@@ -70,13 +70,13 @@ function processNumber(processId: string): number {
   return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
 }
 
-const HARNESS_GUIDELINES = `<harness_guidelines>
-- No one will answer questions: work until the task is fully done and verify the result.
-- Run tests and builds in the foreground with a larger timeout if needed. Use bash with background: true when a command may exceed the timeout or when other independent work can run while it executes; background processes it starts may be stopped when Pi exits. Servers, daemons, or workers that must survive Pi exiting must be started detached from bash (nohup CMD > LOG 2>&1 &, save the pid) and verified alive.
-- Use read rather than cat or sed. When calls do not depend on each other, make them together in one response.
-- Prefer the facts the task and its files give you over your own assumptions.
-- Before finishing, reread the task and check that every requirement it states (names, signatures, files, formats, outputs) is met.
-</harness_guidelines>`;
+const HARNESS_GUIDELINES = [
+  "- No one will answer questions: work until the task is fully done and verify the result.",
+  "- Run tests and builds in the foreground with a larger timeout if needed. Use bash with background: true when a command may exceed the timeout or when other independent work can run while it executes; background processes it starts may be stopped when Pi exits. Servers, daemons, or workers that must survive Pi exiting must be started detached from bash (nohup CMD > LOG 2>&1 &, save the pid) and verified alive.",
+  "- Use read rather than cat or sed. When calls do not depend on each other, make them together in one response.",
+  "- Prefer the facts the task and its files give you over your own assumptions.",
+  "- Before finishing, reread the task and check that every requirement it states (names, signatures, files, formats, outputs) is met.",
+].join("\n");
 
 export default function bashExtension(pi: ExtensionAPI): void {
   const base_env = { ...process.env };
@@ -285,11 +285,10 @@ export default function bashExtension(pi: ExtensionAPI): void {
     pi.on("user_bash", () => ({ operations }));
   }
 
-  pi.on("before_agent_start", (event) => ({
-    systemPrompt: event.systemPrompt.includes("<harness_guidelines>")
-      ? event.systemPrompt
-      : `${event.systemPrompt}\n\n${HARNESS_GUIDELINES}`,
-  }));
+  pi.on("before_agent_start", (event) => {
+    if (event.systemPrompt.includes("<harness_guidelines>")) return;
+    event.systemPromptOptions.sections.harness_guidelines = HARNESS_GUIDELINES;
+  });
 
   pi.on("session_start", async (_event, ctx) => {
     activeCtx = ctx;
