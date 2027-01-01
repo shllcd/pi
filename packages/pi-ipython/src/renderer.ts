@@ -156,8 +156,8 @@ function formatCall(call: NestedCall, theme: Theme, expanded: boolean): string {
 
 function textContent(result: AgentToolResult<IpythonToolDetails>): string {
   return result.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text)
+    .filter((block: { type: string; text?: string }) => block.type === "text")
+    .map((block: { text?: string }) => block.text)
     .join("\n");
 }
 
@@ -205,7 +205,7 @@ export const ipythonRenderers: Pick<IpythonDefinition, "renderCall" | "renderRes
     const calls = result.details?.calls ?? [];
     if (calls.length > 0) {
       const shown = options.expanded ? calls : calls.slice(-CALL_PREVIEW_COUNT);
-      const lines = shown.map((call) => formatCall(call, theme, options.expanded));
+      const lines = shown.map((call: NestedCall) => formatCall(call, theme, options.expanded));
       if (shown.length < calls.length) {
         lines.unshift(
           `${theme.fg("muted", `... (${calls.length - shown.length} earlier calls,`)} ${context.keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`,

@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { contentText, type Message } from "@earendil-works/pi-ai";
+import { contentText, type ImageContent, type Message, type TextContent } from "@earendil-works/pi-ai";
 import {
   buildSessionProjection,
   convertToLlm,
@@ -10,6 +10,25 @@ import {
   type SessionBeforeCompactEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
+
+declare module "@earendil-works/pi-agent-core" {
+  interface CustomAgentMessages {
+    custom: {
+      role: "custom";
+      customType: string;
+      content: string | (TextContent | ImageContent)[];
+      display: boolean;
+      details?: unknown;
+      timestamp: number;
+    };
+    compactionSummary: {
+      role: "compactionSummary";
+      summary: string;
+      tokensBefore: number;
+      timestamp: number;
+    };
+  }
+}
 
 const CONTEXT_FREE_ENTRY_TYPES = new Set(["custom", "label", "session_info", "usage", "thinking_level_change"]);
 const MESSAGE_ARRAY_KEYS = ["messages", "input"] as const;
