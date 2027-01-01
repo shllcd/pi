@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { requestProcessList } from "@shllcd/pi-bash/api";
 import { Type } from "typebox";
 
 import {
@@ -286,6 +287,7 @@ export default function goalExtension(pi: ExtensionAPI): void {
   pi.on("agent_before_settle", (event, ctx) => {
     if (goal === null || goal.status !== "active" || event.outcome !== "completed") return undefined;
     if (ctx.signal?.aborted) return undefined;
+    if (requestProcessList(pi)?.some((process) => process.status === "running")) return undefined;
     const active = goal;
     const signature = progressSignature(runToolCalls);
     stalledTurns = signature !== "" && signature !== lastProgressSignature ? 0 : stalledTurns + 1;

@@ -10,6 +10,9 @@
   "publishConfig": {
     "access": "public"
   },
+  "dependencies": {
+    "@shllcd/pi-bash": "workspace:*"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
