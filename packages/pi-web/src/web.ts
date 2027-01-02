@@ -1,7 +1,6 @@
 import type { Block, ExtractedDocument } from "./document.ts";
 import { extractFeed } from "./feed.ts";
 import { extractHtml } from "./html.ts";
-import { extractPdf } from "./pdf.ts";
 
 export interface FetchOptions {
   deadlineMs: number;
@@ -94,6 +93,7 @@ async function parseResponse(bytes: Uint8Array, contentType: string, finalUrl: s
   }
   if (kind === "pdf") {
     try {
+      const { extractPdf } = await import("./pdf.ts");
       const doc = await extractPdf(bytes, finalUrl);
       return {
         ok: true,
