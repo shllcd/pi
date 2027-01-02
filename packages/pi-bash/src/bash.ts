@@ -69,7 +69,7 @@ interface BashDetails {
   readonly status?: string;
 }
 
-type BashEnv = Record<string, string | undefined>;
+export type BashEnv = Record<string, string | undefined>;
 
 const SHELL_ALIASES: Record<string, string> = {
   cmd: "command",
@@ -263,7 +263,7 @@ function sessionEnv(base_env: BashEnv, ctx: ExtensionToolContext | undefined): B
 interface BashToolDeps {
   readonly settings: BashSettings;
   readonly baseEnv: BashEnv;
-  readonly gitEnv: BashEnv;
+  readonly gitEnv: () => BashEnv;
   readonly shellCheckers: ShellCheckers;
   readonly startBackgroundProcess: (command: string, cwd: string, timeoutSec: number | undefined, env: BashEnv) => ProcessView;
 }
@@ -376,7 +376,7 @@ export function createBashTool(deps: BashToolDeps): ToolDefinition<ReturnType<ty
       if (!existsSync(cwd)) throw new Error(`Working directory does not exist: ${cwd}`);
       const check_error = checkShellCommand(deps.shellCheckers, "bash", params.command);
       if (check_error !== undefined) throw new Error(check_error);
-      const env: BashEnv = { ...sessionEnv(deps.baseEnv, ctx), ...deps.gitEnv };
+      const env: BashEnv = { ...sessionEnv(deps.baseEnv, ctx), ...deps.gitEnv() };
       if (params.background) {
         if (abort?.aborted) {
           return {

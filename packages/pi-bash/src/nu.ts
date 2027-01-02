@@ -37,7 +37,8 @@ interface NuDiagnostic {
 interface NushellSetup {
   readonly path: string | undefined;
   readonly checkers: ShellCheckers;
-  readonly notice: string;
+  readonly notice: () => string;
+  readonly isChecking: () => boolean;
 }
 
 function isExecutableFile(path: string): boolean {
@@ -131,17 +132,6 @@ function formatDiagnostics(command: string, diagnostics: readonly NuDiagnostic[]
   return `Nushell syntax check failed; the command was not run.\n${blocks.join("\n")}`;
 }
 
-function createNushellChecker(nuPath: string): ShellChecker {
-  return {
-    check(command: string): string | undefined {
-      const result = runIdeCheck(nuPath, command);
-      if (result.error !== undefined) return `Nushell syntax check failed to run: ${result.error}`;
-      if (result.diagnostics === undefined || result.diagnostics.length === 0) return undefined;
-      return formatDiagnostics(command, result.diagnostics);
-    },
-  };
-}
-
 export function setupNushell(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): NushellSetup {
   let nuPath: string | undefined;
   try {
@@ -153,29 +143,45 @@ export function setupNushell(env: NodeJS.ProcessEnv = process.env, cwd = process
     return {
       path: undefined,
       checkers: new Map(),
-      notice: "Nushell not found on PATH: nushell syntax checking is off.",
+      notice: () => "Nushell not found on PATH: nushell syntax checking is off.",
+      isChecking: () => false,
     };
   }
-  const good = runIdeCheck(nuPath, 'print "ok"');
-  const bad = runIdeCheck(nuPath, "ls | where");
-  const isProbePassed =
-    good.error === undefined &&
-    good.diagnostics !== undefined &&
-    good.diagnostics.length === 0 &&
-    bad.error === undefined &&
-    bad.diagnostics !== undefined &&
-    bad.diagnostics.length > 0;
-  if (!isProbePassed) {
-    return {
-      path: nuPath,
-      checkers: new Map(),
-      notice: "Nushell syntax check probe failed: nushell syntax checking is off.",
+  const nu_path = nuPath;
+  let probe: { isChecking: boolean; notice: string } | undefined;
+  const ensureProbe = () => {
+    if (probe !== undefined) return probe;
+    const good = runIdeCheck(nu_path, 'print "ok"');
+    const bad = runIdeCheck(nu_path, "ls | where");
+    const isChecking =
+      good.error === undefined &&
+      good.diagnostics !== undefined &&
+      good.diagnostics.length === 0 &&
+      bad.error === undefined &&
+      bad.diagnostics !== undefined &&
+      bad.diagnostics.length > 0;
+    probe = {
+      isChecking,
+      notice: isChecking
+        ? "Nushell syntax checking is on (nu --ide-check)."
+        : "Nushell syntax check probe failed: nushell syntax checking is off.",
     };
-  }
+    return probe;
+  };
+  const checker: ShellChecker = {
+    check(command: string): string | undefined {
+      if (!ensureProbe().isChecking) return undefined;
+      const result = runIdeCheck(nu_path, command);
+      if (result.error !== undefined) return `Nushell syntax check failed to run: ${result.error}`;
+      if (result.diagnostics === undefined || result.diagnostics.length === 0) return undefined;
+      return formatDiagnostics(command, result.diagnostics);
+    },
+  };
   return {
-    path: nuPath,
-    checkers: new Map([["nu", createNushellChecker(nuPath)]]),
-    notice: "Nushell syntax checking is on (nu --ide-check).",
+    path: nu_path,
+    checkers: new Map([["nu", checker]]),
+    notice: () => ensureProbe().notice,
+    isChecking: () => ensureProbe().isChecking,
   };
 }
 

@@ -2,9 +2,8 @@ import type { ExtensionAPI, ExtensionContext, SessionBoundaryDraft } from "@eare
 
 import { parseProcessStatus, publishProcesses, serveProcesses, type ProcessLog, type ProcessStatus, type ProcessSummary } from "./api.ts";
 import { createProcessManager, formatProcessText, type ProcessOutput, type ProcessView } from "./background.ts";
-import { createBashTool, gitFallbackEnv, readBashSettings } from "./bash.ts";
+import { createBashTool, gitFallbackEnv, readBashSettings, type BashEnv } from "./bash.ts";
 import { createNushellOperations, createNuToolDefinition, setupNushell } from "./nu.ts";
-
 const COMPLETION_TYPE = "process-complete";
 const PROCESS_ENTRY_TYPE = "pi-bash-process";
 const OUTPUT_LIMIT_BYTES = 64 * 1024;
@@ -81,7 +80,8 @@ const HARNESS_GUIDELINES = [
 export default function bashExtension(pi: ExtensionAPI): void {
   const base_env = { ...process.env };
   const settings = readBashSettings(base_env);
-  const git_env = gitFallbackEnv(process.cwd(), base_env);
+  let git_env: BashEnv | undefined;
+  const git_env_get = () => (git_env ??= gitFallbackEnv(process.cwd(), base_env));
   const nushell = setupNushell(base_env, process.cwd());
 
   const manager = createProcessManager({
@@ -273,7 +273,7 @@ export default function bashExtension(pi: ExtensionAPI): void {
     createBashTool({
       settings,
       baseEnv: base_env,
-      gitEnv: git_env,
+      gitEnv: git_env_get,
       shellCheckers: nushell.checkers,
       startBackgroundProcess,
     }),
@@ -297,7 +297,7 @@ export default function bashExtension(pi: ExtensionAPI): void {
     notifyProcessesChanged();
     if (!hasNotifiedNushell) {
       hasNotifiedNushell = true;
-      ctx.ui.notify(nushell.notice, nushell.checkers.has("nu") ? "info" : "warning");
+      ctx.ui.notify(nushell.notice(), nushell.isChecking() ? "info" : "warning");
     }
   });
 
